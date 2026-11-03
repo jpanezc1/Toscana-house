@@ -14786,7 +14786,7 @@ function BrandPortal({user, ventas:ventasIniciales, inv:invInicial, cargas, reti
         {/* ══ VENTAS ══ */}
         {tab==="ventas"&&(
           <div>
-            <div style={{marginBottom:12}}><Btn secondary onClick={()=>exportarMovimientosPortal("ventas")}>Exportar ventas del mes</Btn></div>
+            <div style={{marginBottom:12}}><IOSBtn variant="outline" onPress={()=>exportarMovimientosPortal("ventas")}>Exportar ventas del mes</IOSBtn></div>
             {/* ── Buscador ventas ── */}
             <div style={{position:"relative",marginBottom:12}}>
               <input
@@ -15102,7 +15102,7 @@ function BrandPortal({user, ventas:ventasIniciales, inv:invInicial, cargas, reti
                 <span>📤 Retiros — {MESES[mes]} {anio}</span>
                 <span style={{fontSize:13,color:C.label3,fontWeight:400}}>{retirosMarca.length} retiro{retirosMarca.length!==1?"s":""}</span>
               </div>
-              <div style={{marginBottom:12}}><Btn secondary onClick={()=>exportarMovimientosPortal("retiros")}>Exportar retiros del mes</Btn></div>
+              <div style={{marginBottom:12}}><IOSBtn variant="outline" onPress={()=>exportarMovimientosPortal("retiros")}>Exportar retiros del mes</IOSBtn></div>
               {retirosMarca.length===0
                 ? <div style={{textAlign:"center",padding:30,color:C.label3,fontFamily:FONT,fontSize:13}}>
                     Sin retiros registrados para esta marca en el mes seleccionado
@@ -15207,8 +15207,8 @@ function BrandPortal({user, ventas:ventasIniciales, inv:invInicial, cargas, reti
               </div>
             </div>
             <div style={{display:"flex",gap:8,marginTop:16,flexWrap:"wrap"}}>
-              <Btn secondary onClick={()=>verLiquidacionPDF(marca,mes,anio,{...liq,vMarca:vMes})}>PDF completo</Btn>
-              <Btn secondary onClick={()=>exportExcelLiquidacion(marca,vMes,mes,anio)}>Exportar Excel</Btn>
+              <IOSBtn variant="outline" onPress={()=>verLiquidacionPDF(marca,mes,anio,{...liq,vMarca:vMes})}>PDF completo</IOSBtn>
+              <IOSBtn variant="outline" onPress={()=>exportExcelLiquidacion(marca,vMes,mes,anio)}>Exportar Excel</IOSBtn>
             </div>
           </div>
         )}
