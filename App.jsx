@@ -3036,10 +3036,12 @@ function parseMixtoXls(metodoPago, total) {
   if (metodoPago === "giftcard") return { efectivo: total, qr: 0, tarjeta: 0 };
   return { efectivo: total, qr: 0, tarjeta: 0 };
 }
-function calcLiqMarca(vMarca, marcaId, MK) {
-  const cfg = leerCfgLiq(marcaId);
+function calcLiqMarca(vMarca, marcaId, MK, opciones) {
+  opciones=opciones||{};
+  const cfg = opciones.cfg || leerCfgLiq(marcaId);
   let brutoEf = 0, brutoQR = 0, brutoTJ = 0;
   vMarca.forEach(v => {
+    if(v.anulada||v.canal==="loop"||/^Loop\b/.test(String(v.metodoPago||"")))return;
     // sub: subtotal neto de items de ESTA marca (cada ítem con SU descuento).
     // netItemSub aplica el descuento por marca del ítem → cada marca absorbe
     // solo el suyo, nunca el de otra marca en la misma venta.
@@ -3057,7 +3059,7 @@ function calcLiqMarca(vMarca, marcaId, MK) {
   const subBanco = bruto - descTJ;
   const comision = subBanco * (Number(cfg.pctComision)  || 0) / 100;
   const alquiler = Number(cfg.alquiler) || 0;
-  const gastos   = MK ? leerGastosLiq(marcaId, MK) : [];
+  const gastos   = opciones.gastos || (MK ? leerGastosLiq(marcaId, MK) : []);
   const totalGastos = gastos.reduce((s,g)=>s+(Number(g.monto)||0),0);
   const neto     = subBanco - comision - alquiler - totalGastos;
   return { bruto, brutoEf, brutoQR, brutoTJ, descTJ, subBanco, comision, alquiler, gastos, totalGastos, neto, cfg };
@@ -6580,37 +6582,10 @@ function LiqModal({marcaId,ventas,mes,anio,MK,cierres,setCierres,onClose,syncCie
   const vMarca=vMes.filter(v=>v.items.some(i=>i.marcaId===marcaId));
   const cerrado=cierres[`${MK}-${marcaId}`]?.cerrado;
 
-  function getMontosMixtos(venta){
-    if(venta.metodoPago?.startsWith("mixto|")){
-      const parts = venta.metodoPago.split("|").slice(1);
-      const obj = {efectivo:0,qr:0,tarjeta:0};
-      parts.forEach(p=>{const[k,v]=p.split(":");obj[k]=parseFloat(v)||0;});
-      const total = obj.efectivo+obj.qr+obj.tarjeta;
-      return total>0?obj:{efectivo:venta.total,qr:0,tarjeta:0};
-    }
-    if(venta.metodoPago==="qr") return {efectivo:0,qr:venta.total,tarjeta:0};
-    if(venta.metodoPago==="tarjeta") return {efectivo:0,qr:0,tarjeta:venta.total};
-    return {efectivo:venta.total,qr:0,tarjeta:0};
-  }
-
-  let brutoEfect=0, brutoQR=0, brutoTarjeta=0;
-  vMarca.forEach(v=>{
-    const sub = v.items.filter(i=>i.marcaId===marcaId).reduce((s,i)=>s+i.subtotal,0);
-    const ventaTotal = v.total || v.items.reduce((s,i)=>s+i.subtotal,0) || sub;
-    const pct = ventaTotal > 0 ? sub/ventaTotal : 1;
-    const montos = getMontosMixtos(v);
-    brutoEfect += montos.efectivo * pct;
-    brutoQR += montos.qr * pct;
-    brutoTarjeta += montos.tarjeta * pct;
-  });
-
-  const bruto = brutoEfect + brutoQR + brutoTarjeta;
-  // Prendas de esta marca que vendió Loop: salen del depósito pero Toscana no las cobra ni las liquida.
-  const prendasLoop = vMarca.filter(v=>!v.anulada&&esVentaLoop(v)).reduce((s,v)=>s+v.items.filter(i=>i.marcaId===marcaId).reduce((a,i)=>a+(Number(i.cantidad)||0),0),0);
-  const descTarjeta = brutoTarjeta * pctTarjeta/100;
-  const subtotalBanco = bruto - descTarjeta;
-  const comision = subtotalBanco * pctComision/100;
-  const neto = subtotalBanco - comision - alquiler - totalGastos;
+  // Mismo cálculo para administrador, portal y exportaciones.
+  const calculo=calcLiqMarca(vMarca,marcaId,MK,{cfg,gastos});
+  const {bruto,brutoEf:brutoEfect,brutoQR,brutoTJ:brutoTarjeta,descTJ:descTarjeta,subBanco:subtotalBanco,comision,neto}=calculo;
+  const prendasLoop=vMarca.filter(v=>esVentaLoop(v)).reduce((s,v)=>s+v.items.filter(i=>i.marcaId===marcaId).reduce((a,i)=>a+(Number(i.cantidad)||0),0),0);
 
   return (
     <>
@@ -13631,7 +13606,18 @@ function CampanasCard({marca, campanas=[], onGuardar, onEliminar}){
   );
 }
 
-function BrandPortal({user, ventas, inv, cargas, retiros=[], logout, descuentos={}, onGuardarDescuento, descCodigos={}, onGuardarDescCodigo, onQuitarDescCodigo, campanas=[], onGuardarCampana, onEliminarCampana}){
+function retirosPortalMes(retiros,inv,marcaId,mes,anio){
+  const periodo=`${anio}-${String(mes+1).padStart(2,"0")}`;
+  return retiros.filter(r=>!r.anulada&&String(r.fecha||"").slice(0,7)===periodo&&
+    (Number(r.marcaId)===Number(marcaId)||(!r.marcaId&&inv.some(p=>p.codigo===r.codigo&&Number(p.marcaId)===Number(marcaId)))))
+    .slice().sort((a,b)=>`${b.fecha} ${b.hora||""}`.localeCompare(`${a.fecha} ${a.hora||""}`));
+}
+
+function BrandPortal({user, ventas:ventasIniciales, inv:invInicial, cargas, retiros:retirosIniciales=[], logout, descuentos={}, onGuardarDescuento, descCodigos={}, onGuardarDescCodigo, onQuitarDescCodigo, campanas=[], onGuardarCampana, onEliminarCampana}){
+  const [datosPortal,setDatosPortal]=useState(null);
+  const ventas=datosPortal?.ventas??ventasIniciales;
+  const inv=datosPortal?.inv??invInicial;
+  const retiros=datosPortal?.retiros??retirosIniciales;
   // ── TODOS los hooks ANTES de cualquier return condicional ──
   const isDesktop = useIsDesktop();
   const now = new Date();
@@ -13647,70 +13633,46 @@ function BrandPortal({user, ventas, inv, cargas, retiros=[], logout, descuentos=
 
   const MK = mkKey(mes, anio);
 
-  // ── Canal Realtime propio del portal de marca ─────────────────────────────
-  // Garantiza actualizaciones en tiempo real aunque el Admin esté en otro dispositivo.
+  // Lectura periódica independiente: nunca usa el resync administrativo que
+  // puede re-subir ventas locales pendientes. Un solo snapshot evita mezclar cortes.
   useEffect(()=>{
-    let ch = null;
-    let mounted = true;
+    let disposed=false, busy=false, timer=null, channel=null;
+    setRtStatus("connecting");
+    async function refresh(){
+      if(disposed||busy||document.visibilityState==="hidden")return;
+      busy=true;
+      try{
+        const db=await getSupabase();
+        const [data,rows,ajuste,config]=await Promise.all([
+          sbCargarTodo(),sbSelectAll(db,"retiros"),
+          db.from("kv_sync").select("key,data").eq("key",`gastos_${marcaId}_${MK}`),
+          db.from("config_marca").select("*").eq("marca_id",marcaId)
+        ]);
+        if(!data||ajuste.error||config.error)throw new Error("No se pudo actualizar el portal");
+        if(disposed)return;
+        kvAplicarLocal(`gastos_${marcaId}_${MK}`,ajuste.data?.[0]?.data??[]);
+        if(config.data?.[0])CFG_MARCA_CACHE[marcaId]=config.data[0];
+        setDatosPortal({...data,retiros:rows.map(r=>({id:r.id,fecha:r.fecha,hora:r.hora,codigo:r.codigo,nombre:r.nombre,marcaId:r.marca_id,marcaNombre:r.marca_nombre,cantidad:r.cantidad,destinatario:r.destinatario,motivo:r.motivo,anulada:r.anulada}))});
+        setLastUpdate(Date.now());setRtStatus("live");
+      }catch(e){if(!disposed)setRtStatus("error");}
+      finally{busy=false;}
+    }
+    const schedule=()=>{clearTimeout(timer);timer=setTimeout(refresh,500);};
+    refresh();
+    const interval=setInterval(refresh,15000);
+    document.addEventListener("visibilitychange",refresh);
+    window.addEventListener("online",refresh);
     getSupabase().then(db=>{
-      if(!mounted) return;
-      ch = db.channel(`brand-portal-${marcaId}`)
-        .on("postgres_changes",{event:"INSERT",schema:"public",table:"ventas"},()=>{
-          if(mounted){ setLastUpdate(Date.now()); setRtStatus("live"); }
-        })
-        .on("postgres_changes",{event:"UPDATE",schema:"public",table:"ventas"},()=>{
-          if(mounted){ setLastUpdate(Date.now()); setRtStatus("live"); }
-        })
-        .on("postgres_changes",{event:"UPDATE",schema:"public",table:"inventario"},()=>{
-          if(mounted){ setLastUpdate(Date.now()); setRtStatus("live"); }
-        })
-        .subscribe(status=>{
-          if(!mounted) return;
-          if(status==="SUBSCRIBED") setRtStatus("live");
-          if(status==="CHANNEL_ERROR"||status==="TIMED_OUT") setRtStatus("error");
-        });
-    }).catch(()=>{ if(mounted) setRtStatus("error"); });
-    return ()=>{ mounted=false; if(ch) getSupabase().then(db=>db.removeChannel(ch)).catch(()=>{}); };
-  },[marcaId]); // eslint-disable-line
-
-  // Actualizar lastUpdate cuando cambien ventas o inv (cualquier fuente)
-  useEffect(()=>{ setLastUpdate(Date.now()); },[ventas, inv]);
-
-  // ── Vínculo permanente con la nube: gastos + config de la marca ───────────
-  // El portal de marca ya escuchaba ventas/inventario, pero NO los gastos ni la
-  // config (alquiler/comisión/estado). Por eso un equipo mostraba gastos viejos
-  // ya borrados (p. ej. "dia de la madre") en la liquidación. Ahora la nube es
-  // la única fuente: al montar y ante cualquier cambio en kv_sync/config_marca,
-  // refresca el espejo local (sobreescribe, borra lo eliminado) y recalcula.
-  useEffect(()=>{
-    let mounted=true, ch=null;
-    const refrescar = ()=> Promise.all([sbKVCargarTodo(), sbCargarConfigMarca()])
-      .then(([rows])=>{
-        if(!mounted) return;
-        (rows||[]).forEach(r=> kvAplicarLocal(r.key, r.data)); // la nube manda
-        setLastUpdate(Date.now());
-      }).catch(()=>{});
-    refrescar();
-    getSupabase().then(db=>{
-      if(!mounted) return;
-      ch = db.channel(`brand-sync-${marcaId}`)
-        .on("postgres_changes",{event:"*",schema:"public",table:"kv_sync"},()=>refrescar())
-        .on("postgres_changes",{event:"*",schema:"public",table:"config_marca"},()=>refrescar())
-        .subscribe();
+      if(disposed)return;
+      channel=db.channel(`portal-lectura-${marcaId}-${MK}`);
+      ["ventas","venta_items","retiros","inventario","kv_sync","config_marca","cierres"].forEach(table=>{
+        channel=channel.on("postgres_changes",{event:"*",schema:"public",table},schedule);
+      });
+      channel.subscribe();
     }).catch(()=>{});
-    return ()=>{ mounted=false; if(ch) getSupabase().then(db=>db.removeChannel(ch)).catch(()=>{}); };
-  },[marcaId]); // eslint-disable-line
+    return()=>{disposed=true;clearInterval(interval);clearTimeout(timer);document.removeEventListener("visibilitychange",refresh);window.removeEventListener("online",refresh);if(channel)getSupabase().then(db=>db.removeChannel(channel));};
+  },[marcaId,MK]);
 
-  // También refresca al volver a la pestaña (equipo que estuvo en segundo plano)
-  useEffect(()=>{
-    const onVis = ()=>{ if(document.visibilityState==="visible"){
-      Promise.all([sbKVCargarTodo(), sbCargarConfigMarca()]).then(([rows])=>{
-        (rows||[]).forEach(r=> kvAplicarLocal(r.key, r.data)); setLastUpdate(Date.now());
-      }).catch(()=>{});
-    }};
-    document.addEventListener("visibilitychange", onVis);
-    return ()=> document.removeEventListener("visibilitychange", onVis);
-  },[]); // eslint-disable-line
 
   // Ventas filtradas por marca (excluir anuladas) — seguro si marca es null
   const todasMarca = useMemo(()=>
@@ -13722,7 +13684,7 @@ function BrandPortal({user, ventas, inv, cargas, retiros=[], logout, descuentos=
 
   // Helpers de bruto y unidades para esta marca
   const mid = marca?.id ?? -1;
-  function brutoV(vs){ return vs.reduce((s,v)=>s+v.items.filter(i=>i.marcaId===mid).reduce((ss,i)=>ss+i.subtotal,0),0); }
+  function brutoV(vs){ return vs.reduce((s,v)=>s+v.items.filter(i=>i.marcaId===mid).reduce((ss,i)=>ss+netItemSub(v,i),0),0); }
   function udsV(vs){   return vs.reduce((s,v)=>s+v.items.filter(i=>i.marcaId===mid).reduce((ss,i)=>ss+i.cantidad,0),0); }
 
   const brutoMes = useMemo(()=>brutoV(vMes),[vMes]);
@@ -13752,6 +13714,24 @@ function BrandPortal({user, ventas, inv, cargas, retiros=[], logout, descuentos=
   // Liquidación con config real (incluye gastos extra del período)
   const liq = useMemo(()=>calcLiqMarca(vMes, mid, MK),[vMes, mid, MK, lastUpdate]);
   const gastos = liq.gastos;
+  const retirosDelMes=useMemo(()=>retirosPortalMes(retiros,inv,mid,mes,anio),[retiros,inv,mid,mes,anio]);
+  async function exportarMovimientosPortal(tipo){
+    try{
+      const XLSX=await loadXLSX();
+      const detalle=(i)=>datosVisiblesProducto({...inv.find(p=>p.codigo===i.codigo&&Number(p.marcaId)===mid),...i});
+      const rows=tipo==="ventas"
+        ? [["Venta","Fecha","Hora","Código","Producto","Descripción","Color","Talla","Cantidad","Precio unitario","Descuento Bs","Neto Bs","Estado"],
+          ...ventas.filter(v=>v.mk===MK).flatMap(v=>(v.items||[]).filter(i=>Number(i.marcaId)===mid).map(i=>{
+            const d=detalle(i),base=Number(i.precioUnit)*Number(i.cantidad),neto=netItemSub(v,i);
+            return [v.id,v.fecha,v.hora,i.codigo,i.nombre,d.detalle,d.color,d.talla,i.cantidad,i.precioUnit,Math.round((base-neto)*100)/100,v.anulada?0:neto,v.anulada?"Anulada":"Activa"];
+          }))]
+        : [["Fecha","Hora","Código","Producto","Descripción","Color","Talla","Cantidad","Motivo"],...retirosDelMes.map(r=>{const d=detalle(r);return[r.fecha,r.hora,r.codigo,r.nombre,d.detalle,d.color,d.talla,r.cantidad,r.motivo||""];})];
+      const wb=XLSX.utils.book_new(),ws=XLSX.utils.aoa_to_sheet(rows);
+      ws["!cols"]=rows[0].map(()=>({wch:22}));
+      XLSX.utils.book_append_sheet(wb,ws,tipo==="ventas"?"Ventas":"Retiros");
+      descargarArchivo(new Blob([XLSX.write(wb,{bookType:"xlsx",type:"array"})],{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}),`${marca.nombre}_${tipo}_${anio}-${mes+1}.xlsx`);
+    }catch(e){alert("No se pudo exportar. Volvé a intentar.");}
+  }
 
   // GC usadas en ventas de esta marca este mes
   const gcMarca = useMemo(()=>vMes.reduce((s,v)=>{
@@ -14186,7 +14166,7 @@ function BrandPortal({user, ventas, inv, cargas, retiros=[], logout, descuentos=
     {id:"retiros",    icon:"📤", label:"Retiros"},
     {id:"inventario", icon:"◫", label:"Inventario"},
     {id:"cargas",     icon:"◉", label:"Cargas"},
-    {id:"liquidacion",icon:"◎", label:"Liquidar"},
+    {id:"liquidacion",icon:"◎", label:"Liquidación"},
   ];
   const BRAND_GROUPS=[
     {label:"Principal", ids:["dashboard","ventas","retiros"]},
@@ -14797,6 +14777,7 @@ function BrandPortal({user, ventas, inv, cargas, retiros=[], logout, descuentos=
         {/* ══ VENTAS ══ */}
         {tab==="ventas"&&(
           <div>
+            <div style={{marginBottom:12}}><Btn secondary onClick={()=>exportarMovimientosPortal("ventas")}>Exportar ventas del mes</Btn></div>
             {/* ── Buscador ventas ── */}
             <div style={{position:"relative",marginBottom:12}}>
               <input
@@ -14835,7 +14816,7 @@ function BrandPortal({user, ventas, inv, cargas, retiros=[], logout, descuentos=
                 </div>
               : vMesFiltradas.map(v=>{
                   const citems = v.items.filter(i=>i.marcaId===marca.id);
-                  const csub   = citems.reduce((s,i)=>s+i.subtotal,0);
+                  const csub   = citems.reduce((s,i)=>s+netItemSub(v,i),0);
                   const hasFac = !!leerFacturaLocal(v.id);
                   return (
                     <div key={v.id}
@@ -15103,24 +15084,19 @@ function BrandPortal({user, ventas, inv, cargas, retiros=[], logout, descuentos=
 
         {/* ══ RETIROS ══ */}
         {tab==="retiros"&&(()=>{
-          const retirosMarca = retiros.filter(r=>{
-            if(r.anulada) return false; // anulado: se devolvió el stock, no se muestra
-            if(Number(r.marcaId)===mid) return true;
-            if(r.marcaNombre && marca && r.marcaNombre.toLowerCase()===marca.nombre.toLowerCase()) return true;
-            const prod = inv.find(p=>p.codigo===r.codigo);
-            return prod ? Number(prod.marcaId)===mid : false;
-          }).slice().reverse();
+          const retirosMarca = retirosDelMes;
           return (
             <div style={{background:"linear-gradient(180deg,#FFFFFF,#FCFBF9)",boxShadow:"0 1px 2px rgba(20,19,24,.04),0 10px 26px -12px rgba(20,19,24,.14),inset 0 1px 0 rgba(255,255,255,.45)",borderRadius:16,padding:20,
               border:`1px solid ${C.sep}`,boxShadow:"0 1px 4px rgba(0,0,0,0.06)"}}>
               <div style={{fontSize:16,fontWeight:700,color:C.label,fontFamily:FONT,marginBottom:16,
                 display:"flex",alignItems:"center",justifyContent:"space-between"}}>
-                <span>📤 Retiros — {marca?.nombre}</span>
+                <span>📤 Retiros — {MESES[mes]} {anio}</span>
                 <span style={{fontSize:13,color:C.label3,fontWeight:400}}>{retirosMarca.length} retiro{retirosMarca.length!==1?"s":""}</span>
               </div>
+              <div style={{marginBottom:12}}><Btn secondary onClick={()=>exportarMovimientosPortal("retiros")}>Exportar retiros del mes</Btn></div>
               {retirosMarca.length===0
                 ? <div style={{textAlign:"center",padding:30,color:C.label3,fontFamily:FONT,fontSize:13}}>
-                    Sin retiros registrados para esta marca
+                    Sin retiros registrados para esta marca en el mes seleccionado
                   </div>
                 : retirosMarca.map((r,ri)=>(
                   <div key={r.id} style={{
@@ -15134,6 +15110,7 @@ function BrandPortal({user, ventas, inv, cargas, retiros=[], logout, descuentos=
                       <div style={{fontSize:12,color:C.label3,fontFamily:FONT,marginTop:2}}>
                         {r.codigo} · ×{r.cantidad}
                       </div>
+                      <div style={{fontSize:12,color:C.label3,fontFamily:FONT}}>{(()=>{const d=datosVisiblesProducto(inv.find(p=>p.codigo===r.codigo&&Number(p.marcaId)===mid)||r);return[d.detalle,d.color,d.talla].filter(Boolean).join(" · ");})()}</div>
                       <div style={{fontSize:12,color:C.blue,fontFamily:FONT,marginTop:3,fontWeight:500}}>
                         Para: {r.destinatario}
                       </div>
@@ -15171,7 +15148,7 @@ function BrandPortal({user, ventas, inv, cargas, retiros=[], logout, descuentos=
         {tab==="liquidacion"&&(
           <div>
             <div style={{marginBottom:24}}>
-              <div style={{fontSize:10,letterSpacing:"0.14em",textTransform:"uppercase",color:C.label3,fontFamily:FOS.mono,fontWeight:500,                fontFamily:FONT_UI,marginBottom:4,opacity:.65}}>Liquidación estimada</div>
+              <div style={{fontSize:10,letterSpacing:"0.14em",textTransform:"uppercase",color:C.label3,fontFamily:FOS.mono,fontWeight:500,                fontFamily:FONT_UI,marginBottom:4,opacity:.65}}>Liquidación · {datosPortal?.cierres?.[`${MK}-${mid}`]?.cerrado?"Cierre registrado":"Provisional"}</div>
               <div style={{fontSize:13,color:C.label2,fontFamily:FONT}}>
                 {MESES[mes]} {anio} · Basado en configuración Toscana House
               </div>
@@ -15180,7 +15157,7 @@ function BrandPortal({user, ventas, inv, cargas, retiros=[], logout, descuentos=
             {/* Desglose */}
             <div style={{marginBottom:24}}>
               {[
-                {label:"Ventas brutas",                                 value:liq.bruto,     sign:"",  muted:false, bold:false},
+                {label:"Ventas netas (descuentos aplicados)",             value:liq.bruto,     sign:"",  muted:false, bold:false},
                 {label:"Efectivo",                                       value:liq.brutoEf,   sign:"",  muted:true,  bold:false,sub:true},
                 {label:"QR",                                             value:liq.brutoQR,   sign:"",  muted:true,  bold:false,sub:true},
                 {label:"Tarjeta",                                        value:liq.brutoTJ,   sign:"",  muted:true,  bold:false,sub:true},
@@ -15208,7 +15185,7 @@ function BrandPortal({user, ventas, inv, cargas, retiros=[], logout, descuentos=
                   <span style={{fontSize:row.bold?20:row.sub?12:14,fontWeight:row.bold?700:500,
                     color:row.bold?C.green:row.red?C.red:C.label,
                     fontFamily:FONT,letterSpacing:row.bold?"-0.02em":0}}>
-                    {row.sign} {$(Math.abs(row.value))}
+                    {row.sign} {$(row.bold?row.value:Math.abs(row.value))}
                   </span>
                 </div>
               ))}
@@ -15217,8 +15194,12 @@ function BrandPortal({user, ventas, inv, cargas, retiros=[], logout, descuentos=
             <div style={{padding:"12px 14px",borderRadius:10,border:`1px solid ${C.sep}`,
               background:C.bg1}}>
               <div style={{fontSize:11,color:C.label3,fontFamily:FONT_UI,lineHeight:1.7,opacity:.7}}>
-                Estimación automática. El monto final puede variar según revisión de Toscana House.
+                Datos reales del período. Los gastos y reintegros reflejan los ajustes registrados por Toscana House. Actualización automática; si no hay conexión se conserva la última lectura.
               </div>
+            </div>
+            <div style={{display:"flex",gap:8,marginTop:16,flexWrap:"wrap"}}>
+              <Btn secondary onClick={()=>verLiquidacionPDF(marca,mes,anio,{...liq,vMarca:vMes})}>PDF completo</Btn>
+              <Btn secondary onClick={()=>exportExcelLiquidacion(marca,vMes,mes,anio)}>Exportar Excel</Btn>
             </div>
           </div>
         )}
@@ -15227,11 +15208,18 @@ function BrandPortal({user, ventas, inv, cargas, retiros=[], logout, descuentos=
 
       {/* ── Modal detalle venta ── */}
       {ventaSeleccionada&&(
-        <BrandVentaModal
-          venta={ventaSeleccionada}
-          marca={marca}
-          onClose={()=>setVentaSeleccionada(null)}
-        />
+        <Sheet open onClose={()=>setVentaSeleccionada(null)} title={`Venta · ${ventaSeleccionada.fecha}`} tall>
+          <div style={{fontFamily:FONT,color:C.label3,marginBottom:16}}>{ventaSeleccionada.hora} · {ventaSeleccionada.anulada?"Anulada":labelPago(ventaSeleccionada.metodoPago)}</div>
+          {(ventas.find(v=>v.id===ventaSeleccionada.id)?.items||ventaSeleccionada.items||[]).filter(i=>Number(i.marcaId)===mid).map((i,n)=>{
+            const d=datosVisiblesProducto({...inv.find(p=>p.codigo===i.codigo&&Number(p.marcaId)===mid),...i});
+            return <div key={`${i.codigo}-${n}`} style={{padding:"14px 0",borderBottom:`1px solid ${C.sep}`,fontFamily:FONT}}>
+              <div style={{fontWeight:600}}>{i.nombre}</div>
+              <div style={{fontSize:12,color:C.label3,marginTop:4}}>{[i.codigo,d.detalle,d.color,d.talla].filter(Boolean).join(" · ")}</div>
+              <div style={{marginTop:8}}>Cantidad: {i.cantidad} · Precio: {$(i.precioUnit)} · Neto: {$(netItemSub(ventaSeleccionada,i))}</div>
+              <div style={{fontSize:12,color:C.label3}}>Descuento: {$(Number(i.precioUnit)*Number(i.cantidad)-netItemSub(ventaSeleccionada,i))}</div>
+            </div>;
+          })}
+        </Sheet>
       )}
 
       {/* ── Picker cuando el mismo código tiene múltiples ventas ── */}
