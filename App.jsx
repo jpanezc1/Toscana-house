@@ -6776,6 +6776,22 @@ function LiqModal({marcaId,ventas,mes,anio,MK,cierres,setCierres,onClose,syncCie
 const USUARIOS = [
   { usuario: "toscana",  nombre: "Toscana House",  rol: "admin" },
 ];
+function escucharSesionSinBloqueo(db, setUser) {
+  let disposed=false, timer=null, version=0;
+  const {data}=db.auth.onAuthStateChange(function(event,session){
+    const actual=++version;
+    clearTimeout(timer);
+    if(event==="SIGNED_OUT"){setUser(null);return;}
+    if(!session)return;
+    // Supabase espera al callback bajo su bloqueo de sesión. Consultar el
+    // perfil dentro de ese callback puede bloquear también signInWithPassword.
+    timer=setTimeout(async()=>{
+      const perfil=await _perfilDesdeSession(db,session);
+      if(!disposed&&actual===version)setUser(perfil?.estado==="inactivo"?null:perfil);
+    },0);
+  });
+  return ()=>{disposed=true;++version;clearTimeout(timer);data.subscription.unsubscribe();};
+}
 function useAuth() {
   var _hN108 = useState(null); var user = _hN108[0]; var setUser = _hN108[1];
   var _hN108b = useState(false); var authReady = _hN108b[0]; var setAuthReady = _hN108b[1];
@@ -6799,19 +6815,12 @@ function useAuth() {
 
   // Escuchar cambios de sesión (token refresh, signout desde otra pestaña)
   useEffect(function(){
-    var sub = null;
+    let detener=null,disposed=false;
     (async function(){
       const db = await getSupabase();
-      const { data } = db.auth.onAuthStateChange(async function(event, session){
-        if (event === "SIGNED_OUT") { setUser(null); return; }
-        if (session) {
-          const perfil = await _perfilDesdeSession(db, session);
-          if (perfil) setUser(perfil);
-        }
-      });
-      sub = data.subscription;
-    })();
-    return function(){ if (sub) sub.unsubscribe(); };
+      if(!disposed)detener=escucharSesionSinBloqueo(db,setUser);
+    })().catch(()=>{});
+    return function(){disposed=true;if(detener)detener();};
   }, []);
 
   async function login(usuario, password) {
