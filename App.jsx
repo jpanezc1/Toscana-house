@@ -10051,6 +10051,26 @@ function codigoExistenteEnDescripcion(desc, marcaId, precio, talla, color, inven
     return !colorAnterior||!color||normal(colorAnterior)===normal(color);
   })||null;
 }
+function resolverEtiquetaImportacion(inv,f,conCodigo){
+  const n=v=>String(v??"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").trim().replace(/\s+/g," ").toUpperCase();
+  const marca=p=>f.marcaId!=null && p.marcaId!=null ? String(p.marcaId)===String(f.marcaId) : n(p.marcaNombre)===n(f.marcaNombre);
+  const talla=p=>extraerTalla(p.descripcion)||p.subcat||extraerTallaCodigo(p.codigo)||"";
+  const color=p=>n((p.descripcion||"").match(/COLOR:\s*([^·\n]+)/i)?.[1]);
+  if(conCodigo){
+    const hit=inv.filter(p=>n(p.codigo)===n(f.sku));
+    if(!hit.length)return {};
+    if(hit.length!==1||!marca(hit[0]))return {error:"Código compartido o de otra marca: revisá la etiqueta"};
+    if(talla(hit[0])&&f.talla&&tallaComparable(talla(hit[0]))!==tallaComparable(f.talla))
+      return {error:"La talla no coincide con la ficha de la etiqueta"};
+    if(n(hit[0].nombre)!==n(f.desc))return {opciones:hit};
+    return {producto:hit[0]};
+  }
+  const opciones=inv.filter(p=>marca(p)&&n(p.nombre)===n(f.desc)&&
+    (!talla(p)||!f.talla||tallaComparable(talla(p))===tallaComparable(f.talla)));
+  if(opciones.length===1 && color(opciones[0])===n(f.color) && talla(opciones[0]))return {producto:opciones[0]};
+  return opciones.length ? {opciones} : {};
+}
+
 function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
   const isDesktop = useIsDesktop();
   const [preview,    setPreview]    = useState([]);
@@ -10060,6 +10080,8 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
   const [filtro,     setFiltro]     = useState("todas"); // todas|validas|errores|dups
   const [verif,      setVerif]      = useState(null); // verificación post-carga
   const fileRef = useRef(null);
+  const archivoDigest = useRef("");
+  const confirmando = useRef(false);
   const invRef  = useRef(inv);
   useEffect(()=>{ invRef.current = inv; },[inv]);
 
@@ -10086,6 +10108,8 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
     try{
       const XLSX = await loadXLSX();
       const buf  = await file.arrayBuffer();
+      archivoDigest.current=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",buf)),b=>b.toString(16).padStart(2,"0")).join("");
+      confirmando.current=false;
       const wb   = XLSX.read(buf,{type:"array"});
       if(onArchivoCapturado) onArchivoCapturado(file);
 
@@ -10281,7 +10305,6 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
       }
 
       // ── Construir índice de códigos existentes (local + normalizado) ──
-      const codigosExistentes = new Set(inv.map(p=>p.codigo.toUpperCase().trim()));
 
       // ── Índice de descripción existente → producto del inventario ─────
       // Clave: marca|nombre|talla|color — permite detectar mismo item con código diferente
@@ -10289,19 +10312,10 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
         const nk=s=>norm(String(s||"")).toUpperCase().trim().replace(/\s+/g," ");
         return [nk(marca),nk(nombre),nk(talla),nk(color)].join("|");
       }
-      const descExistente = new Map();
-      const descExistenteSinColor = new Map(); // fallback: match sin color
-      for(const p of inv){
-        const talla = extraerTalla(p.descripcion)||p.subcat||extraerTallaCodigo(p.codigo)||"";
-        const color = (p.descripcion||"").match(/COLOR:\s*([^·\n]+)/i)?.[1]?.trim()||"";
-        descExistente.set(descKey(p.marcaNombre,p.nombre,talla,color), p);
-        if(!color) descExistenteSinColor.set(descKey(p.marcaNombre,p.nombre,talla,""), p);
-      }
 
       // ── Iterar filas de datos ─────────────────────────────────────────
       const usadosSet      = new Set();
       const filas          = [];
-      const variantesUsadas = new Map(); // baseCodigo → Set de sufijos ya asignados en este lote
 
       // Fila de marca constante: si TODO el archivo es de una sola marca
       // detectada en el nombre del archivo, usarla como fallback
@@ -10422,51 +10436,17 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
         // a filas con código auto-generado — con descripciones genéricas de plantilla
         // ("Aretes" sin talla/color) agrupaba productos distintos y les reasignaba
         // el código de otro item del inventario.
-        const dk = descKey(fila.marcaNombre, fila.desc, fila.talla, fila.color);
-        const dkSinColor = descKey(fila.marcaNombre, fila.desc, fila.talla, "");
-        const prodExistente = codigosExistentes.has(sku)
-          ? inv.find(p=>p.codigo.toUpperCase()===sku)
-          : (autoSKU
-              ? descExistente.get(dk) || descExistenteSinColor.get(dkSinColor) || null
-              : null);
-
-        if(prodExistente){
-          const colorExistente = ((prodExistente.descripcion||"").match(/COLOR:\s*([^·\n]+)/i)?.[1]||"").trim().toUpperCase();
-          const colorNuevo = (fila.color||"").trim().toUpperCase();
-          // Crear variante si hay color nuevo y es distinto al existente (o no se conoce el color del producto base)
-          const esColorDistinto = colorNuevo && (!colorExistente || colorExistente !== colorNuevo);
-
-          if(esColorDistinto&&!existentePorCodigo){
-            // Color distinto → nuevo código variante usando el código REAL del producto base
-            const baseCodigo = prodExistente.codigo.toUpperCase();
-            if(!variantesUsadas.has(baseCodigo)) variantesUsadas.set(baseCodigo, new Set());
-            const usadas = variantesUsadas.get(baseCodigo);
-
-            // Elegir sufijo: 1 letra → si hay colisión en lote o inventario, usar 2 → 3
-            let sufijo = colorNuevo.charAt(0);
-            let varianteSku = `${baseCodigo}-${sufijo}`;
-            for(let len=2; len<=3; len++){
-              const enInv = inv.find(p=>p.codigo.toUpperCase()===varianteSku && p.id!==prodExistente.id);
-              if(!usadas.has(sufijo) && !enInv) break;
-              sufijo = colorNuevo.slice(0,len);
-              varianteSku = `${baseCodigo}-${sufijo}`;
-            }
-            usadas.add(sufijo);
-
-            fila.sku = varianteSku;
-            fila._autoVariante = `${baseCodigo} → ${varianteSku}`;
-            const varianteExistente = inv.find(p=>p.codigo.toUpperCase()===varianteSku);
-            if(varianteExistente){
-              fila._dup = true;
-              fila._prodExistente = varianteExistente;
-            }
-            // Si no existe → _dup queda false → se crea como producto nuevo
-          } else {
-            // Mismo color o sin color → duplicado normal, suma stock
-            fila._dup = true;
-            fila._prodExistente = prodExistente;
-            if(!codigosExistentes.has(sku)) fila.sku = prodExistente.codigo.toUpperCase();
-          }
+        const identidad = resolverEtiquetaImportacion(inv, fila, !autoSKU);
+        if(identidad.producto){
+          fila._dup=true;
+          fila._prodExistente=identidad.producto;
+          fila.sku=identidad.producto.codigo;
+        } else if(identidad.opciones){
+          fila._opciones=identidad.opciones;
+          fila._bloqueado=true;
+          fila._conflictoColor="Elegí la etiqueta existente o confirmá un producto nuevo";
+        } else if(identidad.error){
+          fila._errs.push(identidad.error);
         }
 
         // Invariante de seguridad: una talla escrita en el código nunca puede
@@ -10501,7 +10481,11 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
       // ── Consolidar duplicados dentro del mismo Excel ─────────────────
       // Código repetido O misma descripción = misma prenda → sumar stock
       const filasMap = new Map();
+      const yaEnviadas=new Set(JSON.parse(localStorage.getItem("th_import_rows_v1:"+archivoDigest.current)||"[]"));
       for(const f of filas){
+        f._rows=[f._row];
+        if(yaEnviadas.has(f._row)){f._enviada=true;filasMap.set("enviada:"+f._row,f);continue;}
+        if(f._bloqueado||f._errs.length){filasMap.set("pendiente:"+f._row,f);continue;}
         const keyByCod = f.sku.toUpperCase();
         const keyByDesc = descKey(f.marcaNombre, f.desc, f.talla, f.color);
         // Priorizar match por código; si no, buscar por descripción
@@ -10511,11 +10495,15 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
         const matchKey = filasMap.has(keyByCod) ? keyByCod
           : (f.autoSKU
               ? ([...filasMap.entries()].find(([,v])=>
-                  descKey(v.marcaNombre,v.desc,v.talla,v.color)===keyByDesc
+                  !v._enviada&&!v._bloqueado&&!v._errs.length&&descKey(v.marcaNombre,v.desc,v.talla,v.color)===keyByDesc
                 )?.[0] || null)
               : null);
         if(matchKey){
           const existing = filasMap.get(matchKey);
+          existing._rows.push(f._row);
+          if(existing.marcaId!==f.marcaId || descKey(existing.marcaNombre,existing.desc,existing.talla,"")!==descKey(f.marcaNombre,f.desc,f.talla,"")){
+            existing._errs.push("El mismo código identifica prendas distintas dentro del archivo");
+          }
           // Mismo código → mismo producto, sumar stock
           existing.stock += f.stock;
           // Categoría distinta → BLOQUEAR: no carga sin confirmación explícita
@@ -10540,21 +10528,32 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
 
   // ── Importar ───────────────────────────────────────────────────────
   async function importar(){
+    if(confirmando.current)return;
+    confirmando.current=true;
+    const ledgerKey="th_import_rows_v1:"+archivoDigest.current;
+    let hechas;
+    try{hechas=new Set(JSON.parse(localStorage.getItem(ledgerKey)||"[]"));}catch{confirmando.current=false;alert("No se pudo verificar el historial de este archivo.");return;}
     setEstado("importando");
-    const importables = preview.filter(f=>f._errs.length===0&&f.desc&&f.marcaId&&f.precio>0&&!f._bloqueado);
+    const validas = preview.filter(f=>!f._enviada&&f._errs.length===0&&f.desc&&f.marcaId&&f.precio>0&&!f._bloqueado);
+    const importables=validas.filter(f=>!f._rows.some(i=>hechas.has(i)));
+    if(!importables.length){confirmando.current=false;setEstado("preview");alert("No hay filas nuevas para cargar en este equipo.");return;}
+    const porCodigo=new Map();
+    for(const f of importables){
+      const k=f.sku.toUpperCase(),prev=porCodigo.get(k);
+      if(prev && (!f._dup||!prev._dup||prev._prodExistente.id!==f._prodExistente.id)){confirmando.current=false;setEstado("preview");alert("Revisá el código repetido: "+k);return;}
+      if(prev)prev.stock+=f.stock;else porCodigo.set(k,{...f});
+    }
+    try{for(const f of importables)for(const i of f._rows)hechas.add(i);localStorage.setItem(ledgerKey,JSON.stringify([...hechas]));}
+    catch{confirmando.current=false;setEstado("preview");alert("No se pudo proteger la carga contra repeticiones.");return;}
     let ok=0, upd=0;
 
-    for(const f of importables){
+    for(const f of porCodigo.values()){
       if(f._dup){
         upd++;
-        const descNueva = componerDescripcionInventario(f.descripcionExtra, f.color, f.talla);
         onImportar({
           tipo:"update", codigo:f.sku, stock:f.stock,
-          nombre: (f.desc||"").toUpperCase()||undefined,
-          descripcion: descNueva||undefined,
-          subcat: f.talla ? f.talla.toUpperCase() : undefined,
-          talla: (f.talla||"").toUpperCase(),
-          color: (f.color||"").toUpperCase(),
+          talla: extraerTalla(f._prodExistente.descripcion)||f._prodExistente.subcat||"",
+          color: (f._prodExistente.descripcion||"").match(/COLOR:\s*([^·\n]+)/i)?.[1]?.trim()||"",
         });
       } else {
         ok++;
@@ -10580,8 +10579,8 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
     }
     // ── Filas omitidas (con errores) — se listan con su motivo ────────
     const omitidos = preview
-      .filter(f=>!(f._errs.length===0&&f.desc&&f.marcaId&&f.precio>0&&!f._bloqueado))
-      .map(f=>({sku:f.sku, desc:f.desc, marca:f.marcaNombre, errs:f._errs}));
+      .filter(f=>!importables.includes(f))
+      .map(f=>({sku:f.sku, desc:f.desc, marca:f.marcaNombre, errs:f._errs.length?f._errs:[f._conflictoColor||f._conflictoCat||"Ya enviada desde este equipo"]}));
 
     // ── Códigos que SÍ deberían quedar en el inventario tras la carga ──
     const codigosEsperados = importables.map(f=>f.sku.toUpperCase().trim());
@@ -10698,8 +10697,8 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
   function onDragLeave(e) { e.preventDefault(); setIsDragging(false); }
   function onDrop(e)      { e.preventDefault(); setIsDragging(false); const f=e.dataTransfer.files?.[0]; if(f){parsearArchivo(f);} }
 
-  function desbloquearFila(sku){
-    setPreview(prev=>prev.map(f=>f.sku.toUpperCase()===sku.toUpperCase()?{...f,_bloqueado:false}:f));
+  function desbloquearFila(row){
+    setPreview(prev=>prev.map(f=>f._row===row&&!f._opciones?{...f,_bloqueado:false}:f));
   }
 
   // ── Preview filtrado ───────────────────────────────────────────────
@@ -10712,11 +10711,12 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
   },[preview,filtro]);
 
   const nConflictos = preview.filter(f=>f._bloqueado).length;
-  const nValidas = preview.filter(f=>f._errs.length===0&&!f._bloqueado).length;
+  const nValidas = preview.filter(f=>!f._enviada&&f._errs.length===0&&!f._bloqueado).length;
   const nErrores = preview.filter(f=>f._errs.length>0).length;
   const nDups    = preview.filter(f=>f._dup&&!f._bloqueado).length;
   const nAuto    = preview.filter(f=>f.autoSKU).length;
-  const nUnidades = preview.filter(f=>f._errs.length===0&&!f._bloqueado).reduce((s,f)=>s+(Number(f.stock)||0),0);
+  const nUnidades = preview.filter(f=>!f._enviada&&f._errs.length===0&&!f._bloqueado).reduce((s,f)=>s+(Number(f.stock)||0),0);
+  const frenar=nErrores>0||preview.some(f=>f._bloqueado&&!f._opciones)||!nValidas;
 
   return (
     <Sheet open title="Importar Excel — Inventario" onClose={onClose} tall>
@@ -10875,10 +10875,10 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
               <span style={{fontSize:16}}>🚫</span>
               <div style={{flex:1}}>
                 <div style={{fontSize:12,fontWeight:700,color:C.red,fontFamily:FONT_UI}}>
-                  {nConflictos} código{nConflictos!==1?"s":""} bloqueado{nConflictos!==1?"s":""} por conflicto de categoría
+                  {nConflictos} fila(s) necesitan revisión
                 </div>
                 <div style={{fontSize:11,color:C.label3,fontFamily:FONT_UI,marginTop:2}}>
-                  Mismo código, categoría distinta. Confirmá fila por fila antes de importar.
+                  Compará con la etiqueta física. Las filas sin etiqueta resuelta no se cargarán.
                 </div>
               </div>
               <button onClick={()=>setFiltro("conflictos")}
@@ -10959,7 +10959,7 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
             {previstaFiltrada.map((f,i)=>{
               const hasErr = f._errs.length>0;
               const rowBg  = f._bloqueado?`${C.red}0a`:hasErr?`${C.red}07`:f._dup?`${C.amber}07`:f._autoVariante?`${C.blue}07`:"transparent";
-              const estadoChip = f._bloqueado
+              const estadoChip = f._enviada ? {txt:"Ya enviada",color:C.label3} : f._bloqueado
                 ? {txt:`🚫 ${f._conflictoColor||f._conflictoCat}`, color:C.red}
                 : hasErr
                 ? {txt:f._errs[0], color:C.red}
@@ -11004,12 +11004,21 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
                       <div style={{fontSize:9,fontWeight:700,color:C.red,fontFamily:FONT_UI,lineHeight:1.3}}>
                         {f._conflictoColor||f._conflictoCat}
                       </div>
-                      <button onClick={()=>desbloquearFila(f.sku)}
+                      {f._opciones ? <select aria-label="Resolver reposición por etiqueta" value="" onChange={e=>{
+                        const v=e.target.value,p=f._opciones.find(x=>String(x.id)===v);
+                        if(!p && !(v==="nuevo"&&f.autoSKU))return;
+                        setPreview(prev=>prev.map(x=>x._row!==f._row?x:{...x,_opciones:null,_bloqueado:false,
+                          _dup:!!p,_prodExistente:p,sku:p?.codigo||x.sku}));
+                      }}>
+                        <option value="">Elegir etiqueta…</option>
+                        {f._opciones.map(p=><option key={p.id} value={p.id}>Reponer {p.codigo} · stock {p.stock}</option>)}
+                        {f.autoSKU&&<option value="nuevo">Crear como producto distinto</option>}
+                      </select> : <button onClick={()=>desbloquearFila(f._row)}
                         style={{background:`${C.red}18`,border:`1px solid ${C.red}50`,borderRadius:6,
                           padding:"2px 6px",fontSize:9,fontWeight:700,color:C.red,cursor:"pointer",
                           fontFamily:FONT_UI,textAlign:"center"}}>
                         Confirmar igual ✓
-                      </button>
+                      </button>}
                     </div>
                   ) : (
                     <div style={{fontSize:9,fontWeight:700,color:estadoChip.color,fontFamily:FONT_UI,
@@ -11031,16 +11040,16 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
           {/* Botones acción */}
           <div style={{display:"flex",flexDirection:"column",gap:8}}>
             {(nValidas>0||nErrores>0||nConflictos>0)&&(
-              <button onClick={(nErrores>0||nConflictos>0)?undefined:importar}
-                style={{background:(nErrores>0||nConflictos>0)?C.sep:C.label,border:"none",borderRadius:14,padding:"14px",
-                  fontSize:15,fontWeight:700,color:(nErrores>0||nConflictos>0)?C.label3:C.bg0,
-                  cursor:(nErrores>0||nConflictos>0)?"not-allowed":"pointer",fontFamily:FONT_UI,
+              <button onClick={frenar?undefined:importar} disabled={frenar}
+                style={{background:frenar?C.sep:C.label,border:"none",borderRadius:14,padding:"14px",
+                  fontSize:15,fontWeight:700,color:frenar?C.label3:C.bg0,
+                  cursor:frenar?"not-allowed":"pointer",fontFamily:FONT_UI,
                   display:"flex",alignItems:"center",justifyContent:"center",gap:8,
-                  opacity:(nErrores>0||nConflictos>0)?.6:1}}>
+                  opacity:frenar?.6:1}}>
                 {nErrores>0
                   ? `⛔ Corregir ${nErrores} error${nErrores!==1?"es":""} en el Excel antes de importar`
                   : nConflictos>0
-                  ? `🚫 Resolver ${nConflictos} conflicto${nConflictos!==1?"s":""} antes de importar`
+                  ? frenar?"Resolver las filas pendientes":`Importar ${nValidas} filas · dejar ${nConflictos} pendientes`
                   : <>✓ Importar {nValidas} producto{nValidas!==1?"s":""} válido{nValidas!==1?"s":""}
                       {nDups>0&&<span style={{fontSize:12,opacity:.8}}>(+{nDups} actualiza stock)</span>}
                     </>
