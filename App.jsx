@@ -8819,6 +8819,8 @@ function CajaTurnosPanel({user,turno,cargando,onTurnoChange,onGoPos}){
   const [ventasTurno,setVentasTurno]=useState([]);
   const [resumen,setResumen]=useState(null);
   const [apertura,setApertura]=useState("");
+  const [motivoApertura,setMotivoApertura]=useState("");
+  const [salidaApertura,setSalidaApertura]=useState("");
   const [contado,setContado]=useState("");
   const [categoria,setCategoria]=useState("gasto");
   const [metodo,setMetodo]=useState("efectivo");
@@ -8878,9 +8880,12 @@ function CajaTurnosPanel({user,turno,cargando,onTurnoChange,onGoPos}){
     if(!valido(apertura,true))return;
     await ejecutar(async()=>{
       const db=await getSupabase();
-      const {data,error:e}=await db.rpc("caja_abrir",{p_efectivo:Number(apertura)});
+      const {data,error:e}=await db.rpc("caja_abrir_conciliada",{
+        p_contado:Number(apertura),p_anterior:ultimo?.id||null,
+        p_motivo:motivoApertura.trim()||null,p_salida_categoria:salidaApertura||null,
+      });
       if(e) throw e;
-      onTurnoChange(data);setApertura("");
+      onTurnoChange(data);setApertura("");setMotivoApertura("");setSalidaApertura("");
     });
   }
   async function guardarMovimiento(){
@@ -8998,7 +9003,8 @@ function CajaTurnosPanel({user,turno,cargando,onTurnoChange,onGoPos}){
       if(!compartido) window.open(`https://wa.me/?text=${encodeURIComponent(texto)}`,"_blank","noopener,noreferrer");
     }).catch(e=>setError(e.message));
   }
-  const ultimo=lista.find(x=>x.estado==="cerrado");
+  const ultimo=lista.filter(x=>x.estado==="cerrado").sort((a,b)=>
+    new Date(b.cerrado_at)-new Date(a.cerrado_at)||String(b.id).localeCompare(String(a.id)))[0];
   const v=resumen?.ventas||{},m=resumen?.movimientos||{};
   const qrNeto=Number(v.qr||0)+Number(m.qr_ingresos||0)-Number(m.qr_egresos||0);
   const salidas=Number(m.retiros||0);
@@ -9021,15 +9027,33 @@ function CajaTurnosPanel({user,turno,cargando,onTurnoChange,onGoPos}){
     :!turno?<div style={{...card,maxWidth:560,marginBottom:22}}>
       <h3 style={{margin:"0 0 7px",fontSize:19}}>Abrir caja</h3>
       <p style={{fontSize:13,color:C.label3,lineHeight:1.55}}>Contá el efectivo con el que arranca el turno, incluida la caja chica. Abrirá con tu usuario: <b>{user.nombre}</b>.</p>
-      {ultimo&&<p style={{fontSize:12,color:C.label3}}>Último cierre: {fecha(ultimo.cerrado_at)} · contado {bs(ultimo.efectivo_contado)}. Ingresá lo recibido físicamente después de cualquier retiro.</p>}
+      {ultimo&&<p style={{fontSize:12,color:C.label3}}>Último cierre: {fecha(ultimo.cerrado_at)} · efectivo esperado al recibir: <b>{bs(ultimo.efectivo_contado)}</b>. Contá lo que recibís; toda diferencia debe quedar justificada.</p>}
+      {ultimo&&valido(apertura,true)&&Number(apertura)!==Number(ultimo.efectivo_contado)&&<div style={{marginBottom:12}}>
+        <p style={{color:C.red,fontSize:13}}>Diferencia al recibir: {bs(Number(apertura)-Number(ultimo.efectivo_contado))}</p>
+        <textarea aria-label="Justificación de apertura" value={motivoApertura} maxLength={260}
+          onChange={e=>setMotivoApertura(e.target.value)} placeholder="Explicá qué ocurrió y quién retiró o entregó el dinero" style={{...inp,width:"100%",boxSizing:"border-box"}}/>
+        {Number(apertura)<Number(ultimo.efectivo_contado)&&<select aria-label="Tratamiento de diferencia" value={salidaApertura} onChange={e=>setSalidaApertura(e.target.value)} style={{...inp,width:"100%",marginTop:8}}>
+          <option value="">Diferencia pendiente de aclarar (no registra gasto)</option>
+          <option value="gasto">Registrar compra o gasto previo a abrir</option>
+          <option value="retiro">Registrar retiro previo a abrir</option>
+          <option value="deposito">Registrar depósito previo a abrir</option>
+        </select>}
+        <p style={{fontSize:12,color:C.label3}}>{salidaApertura?"La salida se registrará una sola vez al abrir. No la vuelvas a anotar como movimiento.":"El motivo queda guardado, pero no borra la diferencia ni reduce el efectivo esperado."}</p>
+      </div>}
       <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
         <input aria-label="Efectivo inicial" type="number" min="0" step="0.01" value={apertura}
-          onChange={e=>setApertura(e.target.value)} placeholder="Efectivo inicial Bs" style={{...inp,flex:"1 1 200px"}}/>
+          onChange={e=>{setApertura(e.target.value);setSalidaApertura("");}} placeholder="Contado físicamente Bs" style={{...inp,flex:"1 1 200px"}}/>
         <button style={{...btn,background:C.green,opacity:busy||!valido(apertura,true)?.5:1}}
-          disabled={busy||!valido(apertura,true)} onClick={abrir}>Abrir caja</button>
+          disabled={busy||!valido(apertura,true)||(ultimo&&Number(apertura)!==Number(ultimo.efectivo_contado)&&motivoApertura.trim().length<5)} onClick={abrir}>Abrir caja</button>
       </div>
     </div>:<>
       <div style={{fontSize:13,color:C.label3,marginBottom:15}}>Turno abierto por <b>{turno.abierto_usuario}</b> · {fecha(turno.abierto_at)} · fondo {bs(turno.efectivo_apertura)}</div>
+      {turno.apertura_motivo&&<div style={{...card,marginBottom:14}}>
+        <b>Entrega de caja</b>
+        <p>Base: {bs(turno.efectivo_apertura)} · contado al recibir: {bs(turno.apertura_contado)}</p>
+        <p>{turno.apertura_motivo}</p>
+        <p>{turno.apertura_movimiento_id?"Salida previa registrada en los movimientos; no volver a descontar.":`Diferencia pendiente de aclarar: ${bs(turno.apertura_diferencia)}`}</p>
+      </div>}
       <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(175px,1fr))",gap:10,marginBottom:18}}>
         {cajaKpi.map(([title,amount,color,tip])=><div key={title} style={card} title={tip}>
           <div style={{fontSize:11,color:C.label3,textTransform:"uppercase",letterSpacing:.5}}>{title}</div>
