@@ -7,6 +7,13 @@ const base={id:1,codigo:'GLO-16ML-002',marcaId:1,nombre:'Gel',descripcion:'TALLA
 const variante={...base,id:2,codigo:base.codigo+'-A',descripcion:'COLOR: AMARILLO · TALLA: 16 ML'};
 const f={sku:base.codigo,desc:'Gel',talla:'16 ML',color:'Amarillo',marcaId:1};
 const resolve=(inv,row=f,sku=true)=>sandbox.resolverEtiquetaImportacion(inv,row,sku);
+test('reposiciones idénticas con sufijo histórico van al código principal sin tocar stock',()=>{
+ const b={...base,precio:300,stock:1},a={...b,id:3,codigo:base.codigo+'-A'};
+ assert.equal(resolve([b,a],{...f,sku:a.codigo}).producto,b);
+ assert.equal(b.stock,1);assert.equal(a.stock,1);
+ assert.equal(resolve([b],{...f,sku:base.codigo+'-B'}).opciones[0],b);
+ assert.equal(resolve([b,{...a,precio:310}],{...f,sku:a.codigo}).producto.codigo,a.codigo);
+});
 test('la etiqueta antigua y la variante impresa conservan cada una su ficha',()=>{
  assert.equal(resolve([base,variante]).producto,base);
  assert.equal(resolve([base,variante],{...f,sku:variante.codigo,color:'Dorado'}).producto,variante);

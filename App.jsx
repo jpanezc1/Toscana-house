@@ -10080,19 +10080,34 @@ function resolverEtiquetaImportacion(inv,f,conCodigo){
   const marca=p=>f.marcaId!=null && p.marcaId!=null ? String(p.marcaId)===String(f.marcaId) : n(p.marcaNombre)===n(f.marcaNombre);
   const talla=p=>extraerTalla(p.descripcion)||p.subcat||extraerTallaCodigo(p.codigo)||"";
   const color=p=>n((p.descripcion||"").match(/COLOR:\s*([^·\n]+)/i)?.[1]);
+  // Una reposición de una ficha histórica idéntica va al código base.
+  // No mueve stock antiguo ni reescribe etiquetas, ventas o retiros.
+  const principal=p=>{
+    const raiz=n(p.codigo).replace(/-[A-Z]{1,3}$/,"");
+    if(raiz===n(p.codigo))return p;
+    const bases=inv.filter(b=>n(b.codigo)===raiz&&marca(b)&&n(b.nombre)===n(p.nombre)&&
+      n(b.descripcion)===n(p.descripcion)&&n(b.subcat)===n(p.subcat)&&Number(b.precio)===Number(p.precio));
+    return bases.length===1?bases[0]:p;
+  };
   if(conCodigo){
     const hit=inv.filter(p=>n(p.codigo)===n(f.sku));
-    if(!hit.length)return {};
+    if(!hit.length){
+      // Un código nuevo no basta para duplicar una prenda ya registrada.
+      const posibles=inv.filter(p=>marca(p)&&n(p.nombre)===n(f.desc)&&
+        (!talla(p)||!f.talla||tallaComparable(talla(p))===tallaComparable(f.talla)));
+      return posibles.length?{opciones:[...new Map(posibles.map(p=>{const b=principal(p);return [b.id,b];})).values()]}:{};
+    }
     if(hit.length!==1||!marca(hit[0]))return {error:"Código compartido o de otra marca: revisá la etiqueta"};
     if(talla(hit[0])&&f.talla&&tallaComparable(talla(hit[0]))!==tallaComparable(f.talla))
       return {error:"La talla no coincide con la ficha de la etiqueta"};
     if(n(hit[0].nombre)!==n(f.desc))return {opciones:hit};
-    return {producto:hit[0]};
+    return {producto:principal(hit[0])};
   }
   const opciones=inv.filter(p=>marca(p)&&n(p.nombre)===n(f.desc)&&
     (!talla(p)||!f.talla||tallaComparable(talla(p))===tallaComparable(f.talla)));
-  if(opciones.length===1 && color(opciones[0])===n(f.color) && talla(opciones[0]))return {producto:opciones[0]};
-  return opciones.length ? {opciones} : {};
+  const unicas=[...new Map(opciones.map(p=>{const b=principal(p);return [b.id,b];})).values()];
+  if(unicas.length===1 && color(unicas[0])===n(f.color) && talla(unicas[0]))return {producto:unicas[0]};
+  return unicas.length ? {opciones:unicas} : {};
 }
 
 function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
@@ -10468,7 +10483,7 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
         } else if(identidad.opciones){
           fila._opciones=identidad.opciones;
           fila._bloqueado=true;
-          fila._conflictoColor="Elegí la etiqueta existente o confirmá un producto nuevo";
+          fila._conflictoColor="Reposición: elegí el código existente; no se creará una variante";
         } else if(identidad.error){
           fila._errs.push(identidad.error);
         }
@@ -11030,13 +11045,12 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
                       </div>
                       {f._opciones ? <select aria-label="Resolver reposición por etiqueta" value="" onChange={e=>{
                         const v=e.target.value,p=f._opciones.find(x=>String(x.id)===v);
-                        if(!p && !(v==="nuevo"&&f.autoSKU))return;
+                        if(!p)return;
                         setPreview(prev=>prev.map(x=>x._row!==f._row?x:{...x,_opciones:null,_bloqueado:false,
                           _dup:!!p,_prodExistente:p,sku:p?.codigo||x.sku}));
                       }}>
                         <option value="">Elegir etiqueta…</option>
                         {f._opciones.map(p=><option key={p.id} value={p.id}>Reponer {p.codigo} · stock {p.stock}</option>)}
-                        {f.autoSKU&&<option value="nuevo">Crear como producto distinto</option>}
                       </select> : <button onClick={()=>desbloquearFila(f._row)}
                         style={{background:`${C.red}18`,border:`1px solid ${C.red}50`,borderRadius:6,
                           padding:"2px 6px",fontSize:9,fontWeight:700,color:C.red,cursor:"pointer",
