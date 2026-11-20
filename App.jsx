@@ -13397,7 +13397,8 @@ function DescuentoMarcaCard({actual, onGuardar}){
 
 // Descuentos por producto (código específico) — portal de marca
 function DescuentosPorCodigoCard({marca, inv, descCodigos={}, onGuardar, onQuitar}){
-  const OPCIONES = [10,20,30,35,40,50];
+  // Mismo límite vigente del cálculo en caja: pasos de 5% hasta 50%.
+  const OPCIONES = [10,15,20,25,30,35,40,45,50];
   const [abierto, setAbierto] = useState(false);
   const [busq, setBusq] = useState("");
   const [sel, setSel] = useState(null);   // producto elegido para configurar
