@@ -1,10 +1,10 @@
 // Generado automáticamente por build.js — no editar a mano
-const CACHE_NAME = "th-cache-1795217307005";
+const CACHE_NAME = "th-cache-1796163113946";
 const CORE_ASSETS = [
   "./",
   "./index.html",
   "./manifest.json",
-  "./bundle-1795217307005.js",
+  "./bundle-1796163113946.js",
   "./public/favicon.ico",
   "./public/logo192.png",
   "./public/logo512.png",

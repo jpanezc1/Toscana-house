@@ -614,6 +614,28 @@ async function sbGuardarUsuarios(lista) {
   } catch(e) { console.warn("Supabase save usuarios:", e.message); return false; }
 }
 
+// Crea el login de una MARCA (portal de marca). Las marcas NO usan Supabase Auth:
+// entran por la tabla usuarios (columna password), así que crear su login no
+// necesita sesión de admin ni la edge function. Esto permite dar de alta marcas
+// desde el sistema aunque la sesión Auth del admin no esté disponible.
+async function sbGuardarUsuarioMarca(usuario, password, nombre, marcaId) {
+  if (!ESCRITURA_NUBE_OK) return true; // barrera: copia no productiva no escribe
+  try {
+    const db = await getSupabase();
+    const { error } = await db.from("usuarios").upsert({
+      usuario: String(usuario||"").toLowerCase().trim(),
+      password,
+      nombre,
+      rol: "marca",
+      marca_id: marcaId ? Number(marcaId) : null,
+      estado: "activo",
+      auth_id: null,
+    }, { onConflict: "usuario" });
+    if (error) throw error;
+    return true;
+  } catch(e) { console.warn("crear usuario marca:", e.message); return false; }
+}
+
 // Escribe SOLO la columna password (preserva nombre/rol/estado/marca).
 // El login lee esta columna desde Supabase → el cambio toma efecto en todas
 // las sesiones apenas queda guardado.
@@ -27527,7 +27549,13 @@ function ConfigTab({user, logout, onRecargarDesdeSupabase, onSyncCompleto, permP
   }
   async function handleGuardarUsuario(data,isNew){
     if(isNew){
-      if(!data.password || !(await sbCrearAuthUsuario(data.usuario,data.password,data.nombre,data.rol,data.marcaId))){
+      // Las marcas entran por la tabla usuarios (sin Auth): su alta no depende
+      // de la sesión de admin ni de la edge function. Caja/admin sí requieren
+      // cuenta de Auth real (libro de caja protegido con JWT).
+      const creada = data.rol==="marca"
+        ? await sbGuardarUsuarioMarca(data.usuario, data.password, data.nombre, data.marcaId)
+        : (data.password && await sbCrearAuthUsuario(data.usuario,data.password,data.nombre,data.rol,data.marcaId));
+      if(!creada){
         addToast(`No se pudo crear la cuenta @${data.usuario}`,"error");return;
       }
       const nuevoUsuario = {...data,password:undefined,estado:"activo",marcaId:data.marcaId?Number(data.marcaId):undefined};
