@@ -18419,10 +18419,11 @@ function App(){
     {id:"config",        icon:"⚙", label:"Config"},
   ];
   // Caja: inicio + POS + ventas + clientes + cambios + inventario + verificación (auditoria)
-  // + config (para cargar la llave de facturación de su equipo; adentro solo ve
-  //   Perfil, Seguridad y Facturación — "Sistema" queda solo para admin).
+  // + V.Antiguas (registrar ventas históricas/libres) + config (para cargar la llave de
+  //   facturación de su equipo; adentro solo ve Perfil, Seguridad y Facturación —
+  //   "Sistema" queda solo para admin).
   const TABS = user?.rol==="caja"
-    ? TABS_ALL.filter(t=>["inicio","th_caja_turnos","pos","ventas","clientes","cambios","inventario","auditoria","config"].includes(t.id))
+    ? TABS_ALL.filter(t=>["inicio","th_caja_turnos","pos","ventas","clientes","cambios","inventario","auditoria","ventas_ant","config"].includes(t.id))
     : user?.rol==="admin" ? TABS_ALL
     : TABS_ALL.filter(t=>t.id!=="auditoria"&&t.id!=="cargas"&&t.id!=="ventas_ant"&&t.id!=="th_caja_turnos");
 
@@ -18659,8 +18660,8 @@ function App(){
           <ClientesTab ventas={ventas} user={user}/>
         )}
 
-        {/* VENTAS ANTIGUAS — solo admin */}
-        {tab==="ventas_ant" && user?.rol==="admin" && (
+        {/* VENTAS ANTIGUAS — admin + caja */}
+        {tab==="ventas_ant" && (user?.rol==="admin"||user?.rol==="caja") && (
           <VentasAntiguas inv={inv} ventas={ventas} cargas={cargasCompletas} onVentaHistorica={handleVentaHistorica} onImportarVentasLibres={handleImportarVentasLibres} user={user}/>
         )}
 
@@ -22855,10 +22856,6 @@ function VentasAntiguas({inv, ventas, cargas, onVentaHistorica, onImportarVentas
       <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:14,flexWrap:"wrap"}}>
         <i className="ti ti-clock-history" style={{fontSize:20,color:C.label2}} aria-hidden="true"/>
         <span style={{fontSize:15,fontWeight:600,color:C.label,fontFamily:FONT}}>Ventas antiguas</span>
-        <span style={{fontSize:11,padding:"2px 8px",borderRadius:4,background:"#EEEDFE",color:"#3C3489",
-          fontWeight:500,display:"inline-flex",alignItems:"center",gap:4}}>
-          <i className="ti ti-shield-lock" style={{fontSize:11}} aria-hidden="true"/>Solo admin
-        </span>
         {onImportarVentasLibres&&(
           <button onClick={()=>setShImportLibre(true)}
             style={{marginLeft:"auto",display:"flex",alignItems:"center",gap:6,
