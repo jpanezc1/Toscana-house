@@ -3178,7 +3178,11 @@ async function llamarAdaptador(ruta, body, ms = 45000){
   }
   return j;
 }
-async function factEstado(){ return llamarAdaptador("/api/estado", null, 12000); }
+// Usa POST (cuerpo {}) a propósito: un GET con cabeceras custom dispara un
+// preflight CORS que Safari cachea 24h; si ese preflight viejo no permitía GET,
+// "Probar conexión" queda en "sin conexión" aunque el servicio ya esté bien.
+// El POST comparte el preflight válido de la emisión y esquiva ese caché.
+async function factEstado(){ return llamarAdaptador("/api/estado", {}, 12000); }
 async function verificarNit(nit){
   const cfg = leerCfgFact();
   return llamarAdaptador("/api/verificar-nit", { empresa_slug: cfg.empresa||"toscana", nit: String(nit).replace(/[.\s-]/g,"") }, 15000);
