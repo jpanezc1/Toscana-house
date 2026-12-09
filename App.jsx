@@ -290,6 +290,11 @@ const VENTAS_TUMBA = new Set([
   // solo burst (created_at 17:09:05.12-.14 UTC). Códigos inexistentes 121/103/124,
   // vendedor "Administración", cliente "Ana Ríos". Nadie las hizo.
   "V1788972062481","V1788972369641","V1788972562370",
+  // 2026-12-09: venta normal de caja (QR 340, 19:14, Alejandra) que subió la fila
+  // pero NO las líneas (se cortó la conexión del iPad entre los dos pasos del
+  // guardado). Quedó con 0 ítems. JP pidió eliminarla; se bloquea para que el
+  // outbox del iPad no la re-suba. Se rehace bien al día siguiente.
+  "V1796858046420",
 ]);
 function ventaBloqueada(id){
   const s = String(id || "");
