@@ -331,26 +331,105 @@ async function sbGuardarVenta(venta) {
       cliente_nombre: venta.clienteNombre||null, cliente_telefono: venta.clienteTelefono||null
     });
     if (errVenta) throw errVenta;
-    const items = venta.items.map(it => ({
-      venta_id: venta.id, prod_id: it.prodId, codigo: it.codigo,
-      nombre: it.nombre, marca_id: it.marcaId, marca_nombre: it.marcaNombre,
-      cantidad: it.cantidad, precio_unit: it.precioUnit, subtotal: it.subtotal,
-      desc_pct: it.descPct != null ? it.descPct : null
-    }));
+    // Una venta real siempre tiene prendas (cobrar exige carrito). Una copia
+    // sin prendas es una copia a medias (de la nube o de otro equipo) y NUNCA
+    // debe borrar el detalle que ya está en la nube.
+    if (!venta.items?.length) return true;
     // Reintento seguro: si esta venta ya subió items (retry del outbox tras un
     // fallo parcial), limpiarlos antes de insertar. Evita items DUPLICADOS en la
     // nube, que duplicaban lo liquidado a la marca y el conteo de vendidas.
     await db.from("venta_items").delete().eq("venta_id", venta.id);
-    let { error: errItems } = await db.from("venta_items").insert(items);
-    if (errItems && /desc_pct/.test(errItems.message || "")) {
-      // Columna desc_pct aún no creada (SQL manual pendiente): subir sin ese
-      // detalle para que la venta NUNCA deje de llegar a la nube.
-      ({ error: errItems } = await db.from("venta_items")
-        .insert(items.map(({ desc_pct, ...r }) => r)));
-    }
-    if (errItems) throw errItems;
+    await sbInsertarItemsVenta(db, venta);
     return true;
   } catch(e) { console.warn("Supabase save venta:", e.message); return false; }
+}
+
+async function sbInsertarItemsVenta(db, venta) {
+  const items = venta.items.map(it => ({
+    venta_id: venta.id, prod_id: it.prodId, codigo: it.codigo,
+    nombre: it.nombre, marca_id: it.marcaId, marca_nombre: it.marcaNombre,
+    cantidad: it.cantidad, precio_unit: it.precioUnit, subtotal: it.subtotal,
+    desc_pct: it.descPct != null ? it.descPct : null
+  }));
+  let { error } = await db.from("venta_items").insert(items);
+  if (error && /desc_pct/.test(error.message || "")) {
+    // Columna desc_pct aún no creada (SQL manual pendiente): subir sin ese
+    // detalle para que la venta NUNCA deje de llegar a la nube.
+    ({ error } = await db.from("venta_items")
+      .insert(items.map(({ desc_pct, ...r }) => r)));
+  }
+  if (error) throw error;
+}
+
+// Sube el detalle de una venta SOLO si en la nube no tiene ninguna prenda.
+// No borra nada: repara ventas que llegaron a la nube sin detalle sin pisar
+// lo que otro equipo ya haya subido.
+async function sbSubirItemsSiFaltan(venta) {
+  if (ventaBloqueada(venta?.id) || !ESCRITURA_NUBE_OK) return true;
+  if (!venta?.items?.length) return true;
+  try {
+    const db = await getSupabase();
+    const { count, error } = await db.from("venta_items")
+      .select("venta_id", { count: "exact", head: true }).eq("venta_id", venta.id);
+    if (error) throw error;
+    if (count > 0) return true;
+    await sbInsertarItemsVenta(db, venta);
+    return true;
+  } catch(e) { console.warn("Supabase subir detalle venta:", e.message); return false; }
+}
+
+function itemVentaDesdeFila(i) {
+  return {
+    precioLoop: i.precio_loop != null ? Number(i.precio_loop) : undefined,
+    prodId: i.prod_id, codigo: i.codigo, nombre: i.nombre,
+    marcaId: i.marca_id, marcaNombre: i.marca_nombre,
+    cantidad: i.cantidad, precioUnit: i.precio_unit, subtotal: i.subtotal,
+    descPct: i.desc_pct != null ? Number(i.desc_pct) : undefined
+  };
+}
+
+async function sbItemsDeVentas(ventaIds) {
+  const db = await getSupabase();
+  const { data, error } = await db.from("venta_items").select("*").in("venta_id", ventaIds);
+  if (error) throw error;
+  const out = {};
+  (data || []).forEach(i => { (out[i.venta_id] = out[i.venta_id] || []).push(itemVentaDesdeFila(i)); });
+  return out;
+}
+
+// Reconstruye el detalle de ventas sin prendas desde audit_log: cada cobro
+// guarda ahí qué se vendió. prod_id y marca_id salen del inventario por
+// código. Si algún código no existe o la suma no cuadra con el subtotal de la
+// venta, esa venta no se toca (no se inventan prendas).
+async function sbItemsDesdeAuditoria(ventas, inv) {
+  const db = await getSupabase();
+  const { data, error } = await db.from("audit_log").select("detalle")
+    .in("tipo", ["VENTA", "VENTA_HISTORICA"])
+    .in("detalle->>ventaId", ventas.map(v => String(v.id)));
+  if (error) throw error;
+  const porCodigo = new Map(inv.map(p => [String(p.codigo), p]));
+  const porId = new Map(ventas.map(v => [String(v.id), v]));
+  const out = {};
+  (data || []).forEach(({ detalle: d }) => {
+    const v = porId.get(String(d?.ventaId));
+    const its = Array.isArray(d?.items) ? d.items : [];
+    if (!v || !its.length) return;
+    const items = its.map(it => {
+      const p = porCodigo.get(String(it.codigo));
+      const cantidad = Number(it.cantidad) || 0;
+      const precioUnit = Number(it.precioUnit ?? (cantidad ? it.subtotal / cantidad : 0)) || 0;
+      return p && cantidad > 0 ? {
+        prodId: p.id, codigo: p.codigo, nombre: it.nombre || p.nombre,
+        marcaId: p.marcaId, marcaNombre: p.marcaNombre,
+        cantidad, precioUnit, subtotal: Number(it.subtotal) || precioUnit * cantidad,
+      } : null;
+    });
+    if (items.some(x => !x)) return;
+    const suma = items.reduce((s, x) => s + x.subtotal, 0);
+    if (Math.abs(suma - (Number(v.subtotal) || 0)) > 0.5) return;
+    out[v.id] = items;
+  });
+  return out;
 }
 
 async function sbAnularVenta(ventaId) {
@@ -793,7 +872,12 @@ async function sbCargarTodo() {
     // Reconstruir ventas con sus items. Se descartan las ventas de prueba
     // (id TEST*/Canary) que un equipo con la cola vieja del codex re-inyecta:
     // nunca deben sumar en totales, reportes ni liquidaciones.
-    const ventasCompletas = (ventas||[]).filter(v=>!ventaBloqueada(v.id)).map(v => ({
+    const itemsPorVenta = new Map();
+    (items||[]).forEach(i => {
+      if (!itemsPorVenta.has(i.venta_id)) itemsPorVenta.set(i.venta_id, []);
+      itemsPorVenta.get(i.venta_id).push(itemVentaDesdeFila(i));
+    });
+    const ventasCompletas =(ventas||[]).filter(v=>!ventaBloqueada(v.id)).map(v => ({
       id: v.id, fecha: v.fecha, hora: v.hora, mk: v.mk,
       mes: v.mes, anio: v.anio, total: v.total, subtotal: v.subtotal,
       descPct: v.desc_pct, metodoPago: v.metodo_pago,
@@ -801,13 +885,7 @@ async function sbCargarTodo() {
       clienteNombre: v.cliente_nombre||"", clienteTelefono: v.cliente_telefono||"",
       anulada: v.anulada || false,
       canal: v.canal || "local", pedidoLoop: v.pedido_loop || null, totalLoop: Number(v.total_loop)||0,
-      items: (items||[]).filter(i=>i.venta_id===v.id).map(i=>({
-        precioLoop: i.precio_loop != null ? Number(i.precio_loop) : undefined,
-        prodId: i.prod_id, codigo: i.codigo, nombre: i.nombre,
-        marcaId: i.marca_id, marcaNombre: i.marca_nombre,
-        cantidad: i.cantidad, precioUnit: i.precio_unit, subtotal: i.subtotal,
-        descPct: i.desc_pct != null ? Number(i.desc_pct) : undefined
-      }))
+      items: itemsPorVenta.get(v.id) || []
     }));
 
     // Reconstruir inventario
@@ -1143,6 +1221,17 @@ async function sbCargarAuditLog() {
 const TH_OUTBOX_KEY = "th_sync_outbox";
 let _ventasEnVuelo = 0; // evita cerrar mientras una venta aún no entró al outbox
 let _ventaConfirmando = false; // evita doble click durante verificación del turno
+const _detalleResubiendo = new Set(); // ventas cuyo detalle se está re-subiendo
+
+// Re-sube las prendas de una venta que en la nube quedó sin detalle. Si falla,
+// queda en la cola de reintentos como cualquier venta.
+function resubirDetalleVenta(v){
+  const id = String(v.id);
+  if(_detalleResubiendo.has(id)) return;
+  _detalleResubiendo.add(id);
+  syncConRespaldo("venta", v, ()=>sbSubirItemsSiFaltan(v))
+    .finally(()=>_detalleResubiendo.delete(id));
+}
 
 function getOutbox(){
   try{ return JSON.parse(localStorage.getItem(TH_OUTBOX_KEY)||"[]"); }catch{ return []; }
@@ -1344,17 +1433,21 @@ function useRealtimeSync(setVentas, setInv, setRetiros, setFactoryResetRecibido,
               clienteNombre: v.cliente_nombre||"", clienteTelefono: v.cliente_telefono||"",
               anulada: v.anulada || false,
               canal: v.canal || "local", pedidoLoop: v.pedido_loop || null, totalLoop: Number(v.total_loop)||0,
-              items: (rawItems || []).map(i => ({
-                precioLoop: i.precio_loop != null ? Number(i.precio_loop) : undefined,
-                prodId: i.prod_id, codigo: i.codigo, nombre: i.nombre,
-                marcaId: i.marca_id, marcaNombre: i.marca_nombre,
-                cantidad: i.cantidad, precioUnit: i.precio_unit, subtotal: i.subtotal,
-                descPct: i.desc_pct != null ? Number(i.desc_pct) : undefined
-              }))
+              items: (rawItems || []).map(itemVentaDesdeFila)
             };
             if (mounted) setVentas(prev =>
               prev.some(x => x.id === venta.id) ? prev : [...prev, venta]
             );
+            // La fila de la venta llega antes que sus prendas (se suben en un
+            // segundo paso). Si todavía no estaban, volver a buscarlas.
+            if (!venta.items.length) [4000, 20000].forEach(ms => setTimeout(async () => {
+              if (!mounted) return;
+              try {
+                const its = (await sbItemsDeVentas([venta.id]))[venta.id];
+                if (its?.length && mounted) setVentas(prev => prev.map(x =>
+                  x.id === venta.id && !x.items?.length ? { ...x, items: its } : x));
+              } catch {}
+            }, ms));
           } catch(e) { console.warn("[RT] venta insert:", e.message); }
         })
         // ── Venta actualizada (anulada, etc.) ───────────────────────────
@@ -1421,7 +1514,14 @@ function useRealtimeSync(setVentas, setInv, setRetiros, setFactoryResetRecibido,
         .on("broadcast", {event:"venta_nueva"}, ({payload}) => {
           const v = payload?.v;
           if(ventaBloqueada(v?.id)) return; // venta de prueba o tumba → ignorar
-          if(mounted && v?.id) setVentas(prev => prev.some(x=>x.id===v.id) ? prev : [...prev, v]);
+          if(!mounted || !v?.id) return;
+          setVentas(prev => {
+            const x = prev.find(y=>y.id===v.id);
+            if(!x) return [...prev, v];
+            // Si la copia local llegó sin prendas, completar con las del aviso
+            return !x.items?.length && v.items?.length
+              ? prev.map(y=>y.id===v.id ? {...y, items:v.items} : y) : prev;
+          });
         })
         // ── Broadcast: stock actualizado (ruta rápida para caja concurrente) ──
         .on("broadcast", {event:"inv_update"}, ({payload}) => {
@@ -17696,13 +17796,25 @@ function App(){
       // ── Ventas: misma lógica
       setVentas(prev=>{
         if(data.ventas.length===0 && prev.length>0) return prev;
-        const sbIds = new Set(data.ventas.map(v=>String(v.id)));
+        // Una venta que en la nube no tiene prendas NO pisa la copia local que
+        // sí las tiene: se conserva la local y se vuelve a subir su detalle.
+        // (9-10/12/2026 el iPad perdió así el detalle de 13 ventas y, al
+        // anular dos de ellas, el stock no volvió.)
+        const locales = new Map(prev.map(v=>[String(v.id), v]));
+        const nube = data.ventas.map(v=>{
+          if(v.items.length) return v;
+          const loc = locales.get(String(v.id));
+          if(!loc?.items?.length) return v;
+          resubirDetalleVenta(loc);
+          return {...v, items: loc.items};
+        });
+        const sbIds = new Set(nube.map(v=>String(v.id)));
         const pendientes = prev.filter(v=>!sbIds.has(String(v.id)));
         if(pendientes.length>0){
           pendientes.forEach(v=>sbGuardarVenta(v));
-          return [...data.ventas, ...pendientes];
+          return [...nube, ...pendientes];
         }
-        return data.ventas;
+        return nube;
       });
 
       if(Object.keys(data.cierres).length>0) setCierres(data.cierres);
@@ -17739,6 +17851,39 @@ function App(){
       window.removeEventListener("online", onOnline);
     };
   },[]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Revisión de ventas sin detalle de prendas (equipo admin, cada 10 min) ──
+  // Completa desde la nube o desde la auditoría del cobro las ventas que
+  // quedaron sin prendas, y avisa las que no se pudieron reconstruir. Solo
+  // mira ventas de hace más de 10 min para no competir con el equipo que
+  // todavía las está subiendo.
+  const _revDetalle = useRef(0);
+  const [ventasSinDetalle, setVentasSinDetalle] = useState([]);
+  useEffect(()=>{
+    if(cargando || user?.rol!=="admin" || !ESCRITURA_NUBE_OK) return;
+    const hace10 = Date.now() - 10*60*1000;
+    const faltan = ventas.filter(v=>!v.items?.length && /^VH?\d+$/.test(String(v.id))
+      && Number(String(v.id).replace(/^VH?/,"")) < hace10);
+    if(!faltan.length){ setVentasSinDetalle(p=>p.length ? [] : p); return; }
+    if(Date.now() - _revDetalle.current < 10*60*1000) return;
+    _revDetalle.current = Date.now();
+    (async()=>{
+      try{
+        const enNube = await sbItemsDeVentas(faltan.map(v=>v.id));
+        const sinNube = faltan.filter(v=>!enNube[v.id]);
+        const deAuditoria = sinNube.length ? await sbItemsDesdeAuditoria(sinNube, inv) : {};
+        const reparadas = sinNube.filter(v=>deAuditoria[v.id]);
+        reparadas.forEach(v=>resubirDetalleVenta({...v, items:deAuditoria[v.id]}));
+        const completas = {...enNube, ...deAuditoria};
+        setVentas(prev=>prev.map(x=>!x.items?.length && completas[x.id] ? {...x, items:completas[x.id]} : x));
+        if(reparadas.length) logAudit("VENTA_DETALLE_REPARADO", {
+          resumen:`Detalle de prendas reconstruido desde la auditoría: ${reparadas.map(v=>v.id).join(", ")}`,
+          ventaIds: reparadas.map(v=>v.id),
+        }, user);
+        setVentasSinDetalle(faltan.filter(v=>!completas[v.id]));
+      }catch(e){ console.warn("[Revisión ventas sin detalle]", e.message); }
+    })();
+  },[ventas, user, cargando]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Sincronizar usuarios con Supabase al inicio
   useEffect(()=>{
@@ -18350,12 +18495,25 @@ function App(){
     },user);
   }
 
-  function handleAnularVenta(ventaId){
-    const v = ventas.find(x=>x.id===ventaId);
+  async function handleAnularVenta(ventaId){
+    let v = ventas.find(x=>x.id===ventaId);
     if(!v||v.anulada) return;
     if(v.cajaTurnoId && v.cajaTurnoId!==cajaTurno?.id){
       const ok=window.confirm("Esta venta pertenece a un turno de caja ya cerrado. El PDF histórico no cambiará. Si devolvés efectivo, registrá la salida en el turno actual. ¿Continuar con la anulación?");
       if(!ok) return;
+    }
+    // Sin el detalle de prendas no se sabe qué stock devolver: buscarlo en la
+    // nube y, si no está, en la auditoría del cobro.
+    if(!v.items?.length){
+      let items = null;
+      try{
+        items = (await sbItemsDeVentas([v.id]))[v.id]
+          || (await sbItemsDesdeAuditoria([v], inv))[v.id];
+      }catch{}
+      if(items?.length){
+        v = {...v, items};
+        resubirDetalleVenta(v);
+      } else if(!window.confirm("No se encontró qué prendas tenía esta venta. Si la anulás, el stock NO vuelve solo y hay que corregirlo a mano. ¿Anular igual?")) return;
     }
     const stockCambios = [];
     v.items.forEach(it=>{
@@ -18498,6 +18656,21 @@ function App(){
 
       {/* ── LATENCIA REALTIME (solo admin) ── */}
       {!cargando && user?.rol==="admin" && <PingBadge ms={pingMs}/>}
+
+      {/* ── VENTAS SIN DETALLE QUE NO SE PUDIERON RECONSTRUIR (solo admin) ── */}
+      {!cargando && user?.rol==="admin" && ventasSinDetalle.length>0 && (
+        <div role="alert" style={{
+          position:"fixed", left:16, right:16, bottom:isDesktop?16:96, zIndex:9000,
+          maxWidth:560, margin:"0 auto", background:"#B26A00", color:"#fff",
+          padding:"12px 16px", borderRadius:14, fontFamily:FONT_UI, fontSize:13,
+          fontWeight:600, lineHeight:1.45, boxShadow:"0 6px 24px rgba(0,0,0,0.22)",
+        }}>
+          {ventasSinDetalle.length===1 ? "Hay 1 venta" : `Hay ${ventasSinDetalle.length} ventas`} sin
+          detalle de prendas que no se pudieron reconstruir:{" "}
+          {ventasSinDetalle.map(v=>`${v.fecha} ${v.hora||""} Bs ${v.total} (${v.id})`).join(" · ")}.
+          No suman a las marcas en la liquidación hasta corregirlas.
+        </div>
+      )}
 
       {/* ── RELOJ DESVIADO (todos los roles — las ventas estampan hora local) ── */}
       {!cargando && <ClockDriftBanner driftMin={clockDrift}/>}
