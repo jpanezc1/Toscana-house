@@ -18477,6 +18477,7 @@ function App(){
     logAudit("VENTA", {
       resumen: `Venta Bs ${v.total} · ${v.items.length} ítem(s) · ${marcas}`,
       ventaId: id,
+      version: (typeof document!=="undefined" && document.querySelector('script[src*="bundle-"]')?.src?.match(/bundle-(\d+)\.js/)?.[1]) || null,
       total: v.total,
       subtotal: v.subtotal,
       descuento: v.descPct||0,
