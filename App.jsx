@@ -105,6 +105,64 @@ function rtBroadcast(event, payload){
   if(_rtChannel) _rtChannel.send({type:"broadcast", event, payload}).catch(()=>{});
 }
 
+// ── Recarga ordenada desde la computadora ─────────────────
+// Espera a que no haya un cobro en curso ni prendas en el carrito (máx. 10 min), sube lo pendiente,
+// limpia el service worker y los caches (para no servir el bundle viejo) y
+// recarga. Al volver, el equipo deja en la auditoría un EQUIPO_ACTUALIZADO
+// con su versión y lo que tenga pendiente, para confirmar desde la compu.
+const RECARGA_FORZADA_KEY = "th_recarga_forzada";
+let _recargaPedida = false;
+async function recargarCuandoSeaSeguro(){
+  if(_recargaPedida) return;
+  _recargaPedida = true;
+  const limite = Date.now() + 10*60*1000;
+  while(window.__thOcupado && window.__thOcupado() && Date.now() < limite)
+    await new Promise(r=>setTimeout(r, 2000));
+  try{ await procesarOutbox(); }catch{}
+  try{ localStorage.setItem(RECARGA_FORZADA_KEY, String(Date.now())); }catch{}
+  try{
+    if("serviceWorker" in navigator){
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map(r=>r.unregister()));
+    }
+    if(window.caches){
+      const keys = await caches.keys();
+      await Promise.all(keys.map(k=>caches.delete(k)));
+    }
+  }catch{}
+  window.location.reload();
+}
+function versionDeEsteEquipo(){
+  try{ return document.querySelector('script[src*="bundle-"]')?.src?.match(/bundle-(\d+)\.js/)?.[1] || null; }catch{ return null; }
+}
+function nombreDeEsteEquipo(){
+  const ua = (typeof navigator!=="undefined" && navigator.userAgent) || "";
+  if(/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return "iPad";
+  if(/iPhone/.test(ua)) return "iPhone";
+  if(/Android/.test(ua)) return "Android";
+  if(/Macintosh/.test(ua)) return "Mac";
+  if(/Windows/.test(ua)) return "Windows";
+  return "otro";
+}
+// Si esta carga viene de una recarga forzada, avisa a la nube. La App lo hace
+// con el nombre de quien está conectado; si nadie entra en 25 s, se avisa igual.
+function reportarRecargaForzada(user){
+  let pedida = null;
+  try{ pedida = localStorage.getItem(RECARGA_FORZADA_KEY); }catch{}
+  if(!pedida) return;
+  try{ localStorage.removeItem(RECARGA_FORZADA_KEY); }catch{}
+  const cola = getOutbox();
+  logAudit("EQUIPO_ACTUALIZADO", {
+    resumen: `${nombreDeEsteEquipo()} recargado con la versión ${versionDeEsteEquipo()||"?"}`,
+    equipo: nombreDeEsteEquipo(),
+    version: versionDeEsteEquipo(),
+    pendientesCola: cola.length,
+    ventasPendientes: cola.filter(o=>o.tipo==="venta").length,
+    pedidaEn: Number(pedida),
+  }, user || null);
+}
+if(typeof window!=="undefined") setTimeout(()=>reportarRecargaForzada(null), 25000);
+
 // ── Funciones de sincronización ──────────────────────────
 async function sbGuardarProducto(prod) {
   if (!ESCRITURA_NUBE_OK) return prod?.id ?? null;
@@ -1268,8 +1326,9 @@ let _ventasEnVuelo = 0; // evita cerrar mientras una venta aún no entró al out
 let _ventaConfirmando = false; // evita doble click durante verificación del turno
 // Los actualizadores automáticos (acá y en index.html) no recargan la página
 // mientras una venta se está cobrando o subiendo a la nube.
+let _prendasEnCarrito = 0;  // prendas en el carrito de la caja (cobro empezado)
 if(typeof window!=="undefined") window.__thOcupado = () =>
-  _ventaConfirmando || _ventasEnVuelo>0 || _opsEnVuelo.size>0;
+  _ventaConfirmando || _ventasEnVuelo>0 || _opsEnVuelo.size>0 || _prendasEnCarrito>0;
 const _detalleResubiendo = new Set(); // ventas cuyo detalle se está re-subiendo
 
 // Re-sube las prendas de una venta que en la nube quedó sin detalle. Si falla,
@@ -1653,21 +1712,11 @@ function useRealtimeSync(setVentas, setInv, setRetiros, setFactoryResetRecibido,
           setTimeout(()=>window.location.reload(), 3000);
         })
         // Recarga forzada (para empujar una versión nueva a TODAS las sesiones al
-        // instante). Limpia el service worker y los caches para no servir el
-        // bundle viejo, y recarga. NO borra datos.
-        .on("broadcast", {event:"recargar"}, async () => {
+        // instante; la manda herramientas/actualizar-equipos.command). NO borra
+        // datos y espera a que no haya una venta cobrándose.
+        .on("broadcast", {event:"recargar"}, () => {
           if(!mounted) return;
-          try{
-            if("serviceWorker" in navigator){
-              const regs = await navigator.serviceWorker.getRegistrations();
-              await Promise.all(regs.map(r=>r.unregister()));
-            }
-            if(window.caches){
-              const keys = await caches.keys();
-              await Promise.all(keys.map(k=>caches.delete(k)));
-            }
-          }catch{}
-          window.location.reload();
+          recargarCuandoSeaSeguro();
         })
         .subscribe(status => {
           if (status === "SUBSCRIBED"){
@@ -17926,6 +17975,9 @@ function App(){
     };
   },[]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Recarga forzada desde la compu: avisar con el nombre de quien está conectado.
+  useEffect(()=>{ if(user && !cargando) reportarRecargaForzada(user); },[user?.usuario, cargando]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // ── Control en cada equipo (caja incluida), cada 2 min ──
   // Las ventas de los últimos 3 días que este equipo tiene CON prendas deben
   // estar en la nube con esas mismas prendas. Si la fila falta, se sube
@@ -20083,6 +20135,8 @@ function PedidosLoopCaja(){
 // ══════════════════════════════════════════════════════════
 function POS({inv,onVenta,onVerNota,user,descuentos={},descCodigos={}}){
   var _hN135 = useState([]); var carrito = _hN135[0]; var setCarrito = _hN135[1];;
+  // Carrito con prendas = cobro en curso: las recargas automáticas esperan.
+  useEffect(()=>{ _prendasEnCarrito = carrito.length; return ()=>{ _prendasEnCarrito = 0; }; },[carrito]);
   const reservasLoop = useReservasLoop(true);
   var _hN136 = useState(""); var busq = _hN136[0]; var setBusq = _hN136[1];;
   var _hN137 = useState("efectivo"); var pago = _hN137[0]; var setPago = _hN137[1];;
