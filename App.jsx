@@ -19,6 +19,7 @@ const SUPA_KEY  = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIs
       if(!r.ok) return;
       const {v} = await r.json();
       if(String(v) !== String(BUNDLE_ACTUAL)){
+        if(window.__thOcupado && window.__thOcupado()) return; // venta en curso: probar en la próxima vuelta
         console.log("[TH] Nueva versión detectada — recargando...");
         window.location.reload(true);
       }
@@ -301,7 +302,22 @@ function ventaBloqueada(id){
   return /^TEST/i.test(s) || VENTAS_TUMBA.has(s);
 }
 
-async function sbGuardarVenta(venta) {
+// Un mismo equipo guarda cada venta de a una vez: dos guardados en paralelo
+// (envío directo + reintento + control) podían borrar e insertar cruzados y
+// dejar prendas duplicadas o ninguna.
+const _guardandoVenta = new Map();
+function enFilaPorVenta(id, fn){
+  const k = String(id || "");
+  const previo = _guardandoVenta.get(k) || Promise.resolve();
+  const p = previo.catch(()=>{}).then(fn);
+  _guardandoVenta.set(k, p);
+  p.finally(()=>{ if(_guardandoVenta.get(k)===p) _guardandoVenta.delete(k); }).catch(()=>{});
+  return p;
+}
+function sbGuardarVenta(venta) {
+  return enFilaPorVenta(venta?.id, ()=>sbGuardarVentaUnaVez(venta));
+}
+async function sbGuardarVentaUnaVez(venta) {
   // Guardián: ventas de prueba (id TEST*) y las de la tumba jamás suben a la
   // nube. Un equipo con la cola de reintentos vieja del período codex las
   // re-insertaba en cada arranque; devolver true las marca como "hechas" y las
@@ -359,12 +375,21 @@ async function sbInsertarItemsVenta(db, venta) {
       .insert(items.map(({ desc_pct, ...r }) => r)));
   }
   if (error) throw error;
+  // Confirmar que la nube quedó con TODAS las prendas. Si no, la venta sigue
+  // en la cola de reintentos hasta que cuadre.
+  const { count, error: errCuenta } = await db.from("venta_items")
+    .select("venta_id", { count: "exact", head: true }).eq("venta_id", venta.id);
+  if (errCuenta) throw errCuenta;
+  if (count !== items.length) throw new Error(`detalle incompleto en la nube (${count} de ${items.length})`);
 }
 
 // Sube el detalle de una venta SOLO si en la nube no tiene ninguna prenda.
 // No borra nada: repara ventas que llegaron a la nube sin detalle sin pisar
 // lo que otro equipo ya haya subido.
-async function sbSubirItemsSiFaltan(venta) {
+function sbSubirItemsSiFaltan(venta) {
+  return enFilaPorVenta(venta?.id, ()=>sbSubirItemsSiFaltanUnaVez(venta));
+}
+async function sbSubirItemsSiFaltanUnaVez(venta) {
   if (ventaBloqueada(venta?.id) || !ESCRITURA_NUBE_OK) return true;
   if (!venta?.items?.length) return true;
   try {
@@ -386,6 +411,21 @@ function itemVentaDesdeFila(i) {
     cantidad: i.cantidad, precioUnit: i.precio_unit, subtotal: i.subtotal,
     descPct: i.desc_pct != null ? Number(i.desc_pct) : undefined
   };
+}
+
+// Para cada venta: ¿existe la fila en la nube y cuántas prendas tiene allá?
+async function sbEstadoDetalleVentas(ventaIds) {
+  const db = await getSupabase();
+  const [rv, ri] = await Promise.all([
+    db.from("ventas").select("id").in("id", ventaIds),
+    db.from("venta_items").select("venta_id").in("venta_id", ventaIds),
+  ]);
+  if (rv.error) throw rv.error;
+  if (ri.error) throw ri.error;
+  const existe = new Set((rv.data || []).map(v => String(v.id)));
+  const prendas = new Map();
+  (ri.data || []).forEach(i => prendas.set(String(i.venta_id), (prendas.get(String(i.venta_id)) || 0) + 1));
+  return { existe, prendas };
 }
 
 async function sbItemsDeVentas(ventaIds) {
@@ -846,11 +886,16 @@ async function sbEliminarUsuario(usuario) {
 // PostgREST corta en 1000 filas por request. Este helper trae TODO paginando
 // con .range() hasta que una página devuelve menos de 1000 (fin de la tabla).
 // Sin esto, inventarios/ventas con >1000 filas se cargaban truncados.
-async function sbSelectAll(db, tabla, columns="*") {
+// Pagina de a 1000 SIEMPRE con un orden fijo: sin ORDER BY, Postgres puede
+// devolver las páginas en distinto orden mientras otro equipo escribe, y una
+// fila se salta. Así una venta podía bajar "sin prendas" aunque las tuviera.
+async function sbSelectAll(db, tabla, columns="*", orden=["id"]) {
   const PAGE = 1000;
   let from = 0, out = [];
   for(;;){
-    const { data, error } = await db.from(tabla).select(columns).range(from, from+PAGE-1);
+    let q = db.from(tabla).select(columns);
+    orden.forEach(col => { q = q.order(col, { ascending: true }); });
+    const { data, error } = await q.range(from, from+PAGE-1);
     if(error) throw error;
     out = out.concat(data||[]);
     if(!data || data.length < PAGE) break;
@@ -866,7 +911,7 @@ async function sbCargarTodo() {
       sbSelectAll(db, "inventario"),
       sbSelectAll(db, "ventas"),
       sbSelectAll(db, "venta_items"),
-      sbSelectAll(db, "cierres"),
+      sbSelectAll(db, "cierres", "*", ["id","marca_id"]),
     ]);
 
     // Reconstruir ventas con sus items. Se descartan las ventas de prueba
@@ -1221,6 +1266,10 @@ async function sbCargarAuditLog() {
 const TH_OUTBOX_KEY = "th_sync_outbox";
 let _ventasEnVuelo = 0; // evita cerrar mientras una venta aún no entró al outbox
 let _ventaConfirmando = false; // evita doble click durante verificación del turno
+// Los actualizadores automáticos (acá y en index.html) no recargan la página
+// mientras una venta se está cobrando o subiendo a la nube.
+if(typeof window!=="undefined") window.__thOcupado = () =>
+  _ventaConfirmando || _ventasEnVuelo>0 || _opsEnVuelo.size>0;
 const _detalleResubiendo = new Set(); // ventas cuyo detalle se está re-subiendo
 
 // Re-sube las prendas de una venta que en la nube quedó sin detalle. Si falla,
@@ -1240,14 +1289,29 @@ function setOutbox(lista){
   try{ localStorage.setItem(TH_OUTBOX_KEY, JSON.stringify(lista)); }catch{}
   try{ window.dispatchEvent(new CustomEvent("th-outbox-changed",{detail:{count:lista.length}})); }catch{}
 }
-function pushToOutbox(tipo, payload){
+function pushToOutbox(tipo, payload, enVueloHasta=0){
   const op = { id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`, tipo, payload, ts:Date.now(), intentos:0 };
+  if(enVueloHasta) op.enVueloHasta = enVueloHasta;
   setOutbox([...getOutbox(), op]);
   return op.id;
 }
 function removeFromOutbox(id){
   setOutbox(getOutbox().filter(o=>o.id!==id));
 }
+// El envío directo terminó sin éxito: la operación queda para el reintento.
+function liberarOpOutbox(id){
+  const lista = getOutbox();
+  const op = lista.find(o=>o.id===id);
+  if(!op) return;
+  delete op.enVueloHasta;
+  setOutbox(lista);
+}
+// Operaciones que se anotan en la cola ANTES de enviarse. Si el equipo se
+// corta a mitad del guardado (pantalla bloqueada, cambio a la app del banco,
+// recarga), la venta ya está en la cola y se reintenta sola al volver.
+// (9-10/12/2026: la fila de la venta llegaba y las prendas no.)
+const OPS_ANTES_DE_ENVIAR = new Set(["venta"]);
+const _opsEnVuelo = new Set();
 
 // Ejecuta la operación sb* correspondiente a un ítem de la cola.
 // Devuelve true si Supabase confirmó la escritura (sale de la cola).
@@ -1295,6 +1359,8 @@ async function procesarOutbox(){
   _procesandoOutbox = true;
   try{
     for(const op of getOutbox()){
+      // La está enviando el envío directo (esta pestaña u otra): no duplicar.
+      if(_opsEnVuelo.has(op.id) || (op.enVueloHasta||0) > Date.now()) continue;
       let ok=false;
       try{ ok = await ejecutarOpOutbox(op); }catch{ ok=false; }
       if(ok){
@@ -1371,17 +1437,23 @@ async function syncConRespaldo(tipo, payload, fnDirecto){
   // El estado local del que llama igual se actualiza, así la demo funciona.
   if(!ESCRITURA_NUBE_OK) return true;
   rtBroadcastForOp(tipo, payload);
+  const opId = OPS_ANTES_DE_ENVIAR.has(tipo) ? pushToOutbox(tipo, payload, Date.now()+60000) : null;
+  if(opId) _opsEnVuelo.add(opId);
+  const fallo = () => { if(opId) liberarOpOutbox(opId); else pushToOutbox(tipo, payload); };
   try{
     if(typeof navigator!=="undefined" && navigator.onLine===false){
-      pushToOutbox(tipo, payload);
+      fallo();
       return false;
     }
     const ok = await fnDirecto();
-    if(!ok){ pushToOutbox(tipo, payload); }
+    if(ok){ if(opId) removeFromOutbox(opId); }
+    else fallo();
     return ok;
   }catch(e){
-    pushToOutbox(tipo, payload);
+    fallo();
     return false;
+  }finally{
+    if(opId) _opsEnVuelo.delete(opId);
   }
 }
 
@@ -17811,7 +17883,9 @@ function App(){
         const sbIds = new Set(nube.map(v=>String(v.id)));
         const pendientes = prev.filter(v=>!sbIds.has(String(v.id)));
         if(pendientes.length>0){
-          pendientes.forEach(v=>sbGuardarVenta(v));
+          const enCola = new Set(getOutbox().filter(o=>o.tipo==="venta").map(o=>String(o.payload?.id)));
+          pendientes.filter(v=>v.items?.length && !enCola.has(String(v.id)))
+            .forEach(v=>syncConRespaldo("venta", v, ()=>sbGuardarVenta(v)));
           return [...nube, ...pendientes];
         }
         return nube;
@@ -17851,6 +17925,53 @@ function App(){
       window.removeEventListener("online", onOnline);
     };
   },[]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Control en cada equipo (caja incluida), cada 2 min ──
+  // Las ventas de los últimos 3 días que este equipo tiene CON prendas deben
+  // estar en la nube con esas mismas prendas. Si la fila falta, se sube
+  // entera; si llegó sin prendas o con menos, se completa el detalle. Así la
+  // caja que cobró repara sola lo suyo aunque ningún admin esté conectado.
+  const _ventasCtl = useRef(ventas);
+  _ventasCtl.current = ventas;
+  useEffect(()=>{
+    if(cargando || !user || !ESCRITURA_NUBE_OK) return;
+    let vivo = true;
+    async function controlar(){
+      if(typeof navigator!=="undefined" && navigator.onLine===false) return;
+      const ahora = Date.now();
+      const enCola = new Set(getOutbox().filter(o=>o.tipo==="venta").map(o=>String(o.payload?.id)));
+      const mias = _ventasCtl.current.filter(v=>{
+        const id = String(v.id);
+        if(!/^VH?\d+$/.test(id) || !v.items?.length || enCola.has(id)) return false;
+        const ts = Number(id.replace(/^VH?/,""));
+        return ts > ahora - 3*24*3600*1000 && ts < ahora - 60*1000;
+      });
+      if(!mias.length) return;
+      try{
+        const { existe, prendas } = await sbEstadoDetalleVentas(mias.map(v=>v.id));
+        if(!vivo) return;
+        const arregladas = [];
+        mias.forEach(v=>{
+          const id = String(v.id);
+          const n = prendas.get(id) || 0;
+          if(!existe.has(id)){
+            syncConRespaldo("venta", v, ()=>sbGuardarVenta(v)); arregladas.push(`${id} (venta completa)`);
+          }else if(n===0){
+            resubirDetalleVenta(v); arregladas.push(`${id} (prendas)`);
+          }else if(n < v.items.length){
+            syncConRespaldo("venta", v, ()=>sbGuardarVenta(v)); arregladas.push(`${id} (${n} de ${v.items.length} prendas)`);
+          }
+        });
+        if(arregladas.length) logAudit("VENTA_DETALLE_RESUBIDO", {
+          resumen:`Este equipo volvió a subir a la nube: ${arregladas.join(", ")}`,
+          ventaIds: arregladas.map(x=>x.split(" ")[0]),
+        }, user);
+      }catch(e){ console.warn("[Control ventas en la nube]", e.message); }
+    }
+    const t = setTimeout(controlar, 15000);
+    const iv = setInterval(controlar, 2*60*1000);
+    return ()=>{ vivo=false; clearTimeout(t); clearInterval(iv); };
+  },[cargando, user?.id, user?.rol]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Revisión de ventas sin detalle de prendas (equipo admin, cada 10 min) ──
   // Completa desde la nube o desde la auditoría del cobro las ventas que

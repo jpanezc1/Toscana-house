@@ -332,6 +332,7 @@ const html = `<!DOCTYPE html>
           .then(function(r){return r.json();})
           .then(function(d){
             if(String(d.v) !== String(CURRENT)){
+              if(window.__thOcupado && window.__thOcupado()) return;
               console.log("[TH] Nueva versión "+d.v+" → recargando");
               window.location.reload(true);
             }

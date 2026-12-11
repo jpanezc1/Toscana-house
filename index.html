@@ -180,12 +180,13 @@
   <!-- Auto-updater: detecta nueva versión y recarga sin intervención del usuario -->
   <script>
     (function(){
-      var CURRENT = "1796936964574";
+      var CURRENT = "1797003857284";
       function check(){
         fetch("/version.json?_="+Date.now(),{cache:"no-store"})
           .then(function(r){return r.json();})
           .then(function(d){
             if(String(d.v) !== String(CURRENT)){
+              if(window.__thOcupado && window.__thOcupado()) return;
               console.log("[TH] Nueva versión "+d.v+" → recargando");
               window.location.reload(true);
             }
@@ -196,7 +197,7 @@
     })();
   </script>
   <!-- jsPDF: generación de notas de venta en PDF nativo (ligero, nítido) -->
-  <script src="bundle-1796936964574.js"></script>
+  <script src="bundle-1797003857284.js"></script>
   <!-- Service worker: permite instalar la app y seguir usándola sin internet -->
   <script>
     if("serviceWorker" in navigator){
