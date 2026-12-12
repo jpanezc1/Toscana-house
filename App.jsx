@@ -375,6 +375,29 @@ function enFilaPorVenta(id, fn){
 function sbGuardarVenta(venta) {
   return enFilaPorVenta(venta?.id, ()=>sbGuardarVentaUnaVez(venta));
 }
+// Diagnóstico temporal (12/12): las prendas no suben al cobrar desde el 9/12.
+// Cada guardado anota en el registro de la nube qué pasos hizo y el error
+// exacto. Una sola vez por venta y resultado, para no llenar el registro.
+const _trazasVenta = new Set();
+function anotarTrazaVenta(venta, traza, resultado, err){
+  try{
+    const id = String(venta?.id||"");
+    const clave = id+"|"+resultado+"|"+(err?.message||"");
+    if(_trazasVenta.has(clave)) return;
+    _trazasVenta.add(clave);
+    const ver = (typeof document!=="undefined" && document.querySelector('script[src*="bundle-"]')?.getAttribute("src")?.match(/bundle-(\d+)/)?.[1]) || "";
+    logAudit("VENTA_NUBE_TRAZA", {
+      resumen: `Guardado de ${id}: ${resultado}`,
+      ventaId: id, resultado, pasos: traza,
+      prendas: venta?.items?.length||0,
+      error: err ? { mensaje: String(err.message||err).slice(0,300), codigo: err.code||null, detalle: err.details||null, pista: err.hint||null } : null,
+      enLinea: typeof navigator!=="undefined" ? navigator.onLine : null,
+      equipo: typeof navigator!=="undefined" ? String(navigator.userAgent||"").slice(0,160) : "",
+      version: ver,
+    });
+  }catch{}
+}
+
 async function sbGuardarVentaUnaVez(venta) {
   // Guardián: ventas de prueba (id TEST*) y las de la tumba jamás suben a la
   // nube. Un equipo con la cola de reintentos vieja del período codex las
@@ -382,6 +405,15 @@ async function sbGuardarVentaUnaVez(venta) {
   // saca de la cola.
   if (ventaBloqueada(venta?.id)) return true;
   if (!ESCRITURA_NUBE_OK) return true; // barrera: copia no productiva no sube ventas
+  const t0 = Date.now(), traza = [];
+  const paso = (n, extra) => traza.push(n+" "+(Date.now()-t0)+"ms"+(extra?" "+extra:""));
+  let terminado = false;
+  const vigia = setTimeout(()=>{ if(!terminado) anotarTrazaVenta(venta, traza.concat(["sigue esperando 30s"]), "colgado"); }, 30000);
+  try {
+    return await sbGuardarVentaPasos(venta, paso, traza);
+  } finally { terminado = true; clearTimeout(vigia); }
+}
+async function sbGuardarVentaPasos(venta, paso, traza) {
   try {
     // Un reintento de un equipo que quedó abierto puede traer un mk antiguo.
     // La fecha de la venta manda también en la persistencia, incluso al
@@ -404,28 +436,38 @@ async function sbGuardarVentaUnaVez(venta) {
       vendedor: venta.vendedor, etiqueta_img: venta.etiquetaImg||null,
       cliente_nombre: venta.clienteNombre||null, cliente_telefono: venta.clienteTelefono||null
     });
+    paso("venta", errVenta ? "error" : "ok");
     if (errVenta) throw errVenta;
     // Una venta real siempre tiene prendas (cobrar exige carrito). Una copia
     // sin prendas es una copia a medias (de la nube o de otro equipo) y NUNCA
     // debe borrar el detalle que ya está en la nube.
-    if (!venta.items?.length) return true;
+    if (!venta.items?.length) { paso("sin-prendas-en-el-equipo"); anotarTrazaVenta(venta, traza, "venta sin prendas en el equipo"); return true; }
     // Reintento seguro: si esta venta ya subió items (retry del outbox tras un
     // fallo parcial), limpiarlos antes de insertar. Evita items DUPLICADOS en la
     // nube, que duplicaban lo liquidado a la marca y el conteo de vendidas.
-    await db.from("venta_items").delete().eq("venta_id", venta.id);
-    await sbInsertarItemsVenta(db, venta);
+    const { error: errBorrar } = await db.from("venta_items").delete().eq("venta_id", venta.id);
+    paso("limpiar", errBorrar ? "error "+String(errBorrar.message||"").slice(0,120) : "ok");
+    await sbInsertarItemsVenta(db, venta, paso);
+    anotarTrazaVenta(venta, traza, "ok");
     return true;
-  } catch(e) { console.warn("Supabase save venta:", e.message); return false; }
+  } catch(e) {
+    console.warn("Supabase save venta:", e.message);
+    paso("fallo");
+    anotarTrazaVenta(venta, traza, "error", e);
+    return false;
+  }
 }
 
-async function sbInsertarItemsVenta(db, venta) {
+async function sbInsertarItemsVenta(db, venta, paso = ()=>{}) {
   const items = venta.items.map(it => ({
     venta_id: venta.id, prod_id: it.prodId, codigo: it.codigo,
     nombre: it.nombre, marca_id: it.marcaId, marca_nombre: it.marcaNombre,
     cantidad: it.cantidad, precio_unit: it.precioUnit, subtotal: it.subtotal,
     desc_pct: it.descPct != null ? it.descPct : null
   }));
+  paso("prendas-enviando", String(items.length));
   let { error } = await db.from("venta_items").insert(items);
+  paso("prendas", error ? "error" : "ok");
   if (error && /desc_pct/.test(error.message || "")) {
     // Columna desc_pct aún no creada (SQL manual pendiente): subir sin ese
     // detalle para que la venta NUNCA deje de llegar a la nube.
@@ -437,6 +479,7 @@ async function sbInsertarItemsVenta(db, venta) {
   // en la cola de reintentos hasta que cuadre.
   const { count, error: errCuenta } = await db.from("venta_items")
     .select("venta_id", { count: "exact", head: true }).eq("venta_id", venta.id);
+  paso("conteo", errCuenta ? "error" : String(count));
   if (errCuenta) throw errCuenta;
   if (count !== items.length) throw new Error(`detalle incompleto en la nube (${count} de ${items.length})`);
 }
@@ -1501,6 +1544,7 @@ async function syncConRespaldo(tipo, payload, fnDirecto){
   const fallo = () => { if(opId) liberarOpOutbox(opId); else pushToOutbox(tipo, payload); };
   try{
     if(typeof navigator!=="undefined" && navigator.onLine===false){
+      if(tipo==="venta") anotarTrazaVenta(payload, ["equipo sin conexion"], "sin conexion");
       fallo();
       return false;
     }
