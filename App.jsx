@@ -228,6 +228,40 @@ async function sbGuardarProductosBatch(prods) {
   }
 }
 
+// ── Ficha para Loop (13/12/2026) ──────────────────────────
+// Datos que la marca manda en la planilla y que la tienda online muestra al cliente: tela, calce, largo,
+// ocasión y medidas. Viven en una tabla aparte (producto_ficha, sql/ficha_producto_20261213.sql), por código.
+// No tocan el inventario, el stock ni la caja. Si la tabla todavía no existe o no hay internet, la carga de
+// productos sigue igual: solo queda sin guardarse la ficha, y se avisa.
+const FICHA_CAMPOS = ["tela","calce","largo","ocasion","medidas"];
+const FICHA_CALCES = {ajustado:"Ajustado",slim:"Ajustado",entallado:"Ajustado",regular:"Regular",recto:"Regular",clasico:"Regular",holgado:"Holgado",suelto:"Holgado",amplio:"Holgado",oversize:"Oversize",oversized:"Oversize"};
+function fichaDeFila(valores){
+  const limpio = v => String(v??"").replace(/\s+/g," ").trim().slice(0,160);
+  const f = {};
+  for(const k of FICHA_CAMPOS){ const v = limpio(valores?.[k]); if(v) f[k] = v; }
+  if(f.calce){ const c = FICHA_CALCES[norm(f.calce).toLowerCase().replace(/\s*fit$/,"").trim()]; if(c) f.calce = c; }
+  return Object.keys(f).length ? f : null;
+}
+async function sbGuardarFichas(fichas) {
+  if(!fichas.length) return {ok:true, n:0};
+  if(!ESCRITURA_NUBE_OK) return {ok:false, n:0};
+  try {
+    const db = await getSupabase();
+    const payload = fichas.map(x => ({
+      codigo: x.codigo, marca_id: x.marcaId ?? null,
+      tela: x.ficha.tela||null, calce: x.ficha.calce||null, largo: x.ficha.largo||null,
+      ocasion: x.ficha.ocasion||null, medidas: x.ficha.medidas||null,
+      actualizado_at: new Date().toISOString(),
+    }));
+    const { error } = await db.from("producto_ficha").upsert(payload, { onConflict: "codigo" });
+    if(error) throw error;
+    return {ok:true, n:payload.length};
+  } catch(e) {
+    console.warn("[Supabase] ficha de productos no guardada:", e.message);
+    return {ok:false, n:0};
+  }
+}
+
 // Verifica contra la NUBE (no estado local) qué códigos existen realmente.
 // Devuelve un Set de códigos presentes (en mayúsculas) o null si no se pudo consultar.
 async function sbExistenCodigos(codigos){
@@ -10584,6 +10618,12 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
         cStock  = col("stock","cantidad","qty","existencia","unidades","piezas","disponible","inventario");
       }
 
+      // ── Ficha para Loop: columnas opcionales, solo por nombre exacto ──
+      // Una planilla sin estas columnas se carga igual que siempre.
+      const colExacta = (...names) => { for(const nm of names){ const i = headers.indexOf(nm); if(i>=0) return i; } return -1; };
+      const cFicha = { tela: colExacta("tela","material"), calce: colExacta("calce","fit"), largo: colExacta("largo"),
+                       ocasion: colExacta("ocasion"), medidas: colExacta("medidas","medidas (cm)") };
+
       // ── Si no se encontró columna MARCA por header, inferir de datos ─
       // Escanea primeras 5 filas de datos y ve qué columna contiene
       // un nombre que coincida con alguna marca del sistema
@@ -10753,6 +10793,7 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
           marcaId: marcaEnc?.id||null,
           marcaNombre: marcaEnc?.nombre||marcaRaw||"",
           desc: desc||"", descripcionExtra:detallesRaw, material:materialRaw, detalles:detallesRaw,
+          ficha: fichaDeFila(Object.fromEntries(FICHA_CAMPOS.map(k=>[k, cFicha[k]>=0 ? row[cFicha[k]] : ""]))),
           precio, cat: catRaw||"General",
           talla: tallaRaw, color: colorRaw,
           stock, subcat:"",
@@ -10912,6 +10953,10 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
         }});
       }
     }
+    // ── Ficha para Loop: se guarda aparte, por código, para productos nuevos y ya existentes ──
+    const conFicha = [...porCodigo.values()].filter(f=>f.ficha).map(f=>({codigo:f.sku.toUpperCase().trim(), marcaId:f.marcaId, ficha:f.ficha}));
+    const fichasGuardadas = conFicha.length ? await sbGuardarFichas(conFicha) : {ok:true, n:0};
+
     // ── Filas omitidas (con errores) — se listan con su motivo ────────
     const omitidos = preview
       .filter(f=>!importables.includes(f))
@@ -10921,7 +10966,7 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
     const codigosEsperados = importables.map(f=>f.sku.toUpperCase().trim());
 
     const totalUnidades = importables.reduce((s,f)=>s+(Number(f.stock)||0),0);
-    setStats({ok, upd, skip:omitidos.length, total:preview.length, omitidos, codigosEsperados, totalUnidades});
+    setStats({ok, upd, skip:omitidos.length, total:preview.length, omitidos, codigosEsperados, totalUnidades, fichas:{n:conFicha.length, ok:fichasGuardadas.ok}});
     setVerif({checking:true, intento:0, faltantes:[], confirmados:0, total:codigosEsperados.length});
     setEstado("done");
   }
@@ -11457,6 +11502,14 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
               </div>
             ))}
           </div>
+
+          {stats.fichas?.n>0 && (
+            <div style={{fontSize:12,color:stats.fichas.ok?C.label3:C.red,fontFamily:FONT_UI,marginBottom:14}}>
+              {stats.fichas.ok
+                ? `Ficha para la tienda online guardada en ${stats.fichas.n} ${stats.fichas.n===1?"producto":"productos"} (tela, calce, largo, ocasión o medidas).`
+                : `Los productos se cargaron, pero la ficha para la tienda online de ${stats.fichas.n} ${stats.fichas.n===1?"producto":"productos"} no se guardó. Volvé a subir la planilla con internet.`}
+            </div>
+          )}
 
           {/* ── Verificación post-carga ── */}
           {verif && stats.codigosEsperados?.length>0 && (
