@@ -617,6 +617,37 @@ async function sbAnularVenta(ventaId) {
   } catch(e) { console.warn("Supabase anular venta:", e.message); return false; }
 }
 
+// Corrige la forma de pago de una venta sin anularla. Solo si la venta está en
+// el turno de caja abierto (la caja se ajusta sola) o no tiene turno (venta
+// pasada). Un turno cerrado no se toca: su cierre ya se contó. Se escribe
+// directo y sin cola de reintentos a propósito: un cambio guardado tarde podría
+// caer sobre un turno que ya cerró.
+async function sbCambiarPagoVenta(ventaId, metodoPago) {
+  if (!ESCRITURA_NUBE_OK) return { ok:true };
+  const db = await getSupabase();
+  const { data: fila, error: errFila } = await db.from("ventas")
+    .select("id,total,metodo_pago,anulada,caja_turno_id").eq("id", ventaId).maybeSingle();
+  if (errFila) throw errFila;
+  if (!fila) throw new Error("La venta todavía no llegó a la nube. Probá de nuevo en un minuto.");
+  if (fila.anulada) throw new Error("La venta está anulada.");
+  if (fila.caja_turno_id) {
+    const { data: t, error: errT } = await db.from("th_caja_turnos")
+      .select("id,estado").eq("id", fila.caja_turno_id).maybeSingle();
+    if (errT) throw errT;
+    if (t?.estado !== "abierto") throw new Error("Esta venta es de un turno de caja que ya cerró. No se cambia para no mover un cierre ya contado. Si la plata está en el cajón, registrala en la caja abierta con \"Entró plata\" o \"Retiro\".");
+  }
+  const total = Number(fila.total) || 0;
+  const p = parsePago(metodoPago, total);
+  if (Math.abs(p.efectivo + p.qr + p.tarjeta + p.giftcard - total) > 0.01)
+    throw new Error("Los montos no cuadran con el total de la venta.");
+  const { data: cambiadas, error } = await db.from("ventas").update({
+    metodo_pago: metodoPago, efectivo: p.efectivo, qr: p.qr, tarjeta: p.tarjeta,
+  }).eq("id", ventaId).select("id");
+  if (error) throw error;
+  if (!cambiadas?.length) throw new Error("La nube no aceptó el cambio. No se modificó nada.");
+  return { ok:true, antes: fila.metodo_pago, total, cajaTurnoId: fila.caja_turno_id || null, pagos: p };
+}
+
 async function sbGuardarCierre(key, data) {
   try {
     const db = await getSupabase();
@@ -2744,6 +2775,13 @@ function parsePago(metodoPago, total){
   if(metodoPago in res) res[metodoPago]=total;
   else res.efectivo=total; // fallback
   return res;
+}
+// "mixto|efectivo:80|qr:70" → "Mixto (Efectivo Bs 80, QR Bs 70)"
+function textoFormaPago(mp){
+  const nombre={efectivo:"Efectivo",qr:"QR",tarjeta:"Tarjeta",giftcard:"Gift card"};
+  const s=String(mp||"");
+  if(!s.startsWith("mixto|")) return nombre[s]||s||"sin dato";
+  return "Mixto ("+s.split("|").slice(1).map(p=>{const [k,v]=p.split(":");return `${nombre[k]||k} Bs ${v}`;}).join(", ")+")";
 }
 // Suma parsePago sobre un array de ventas → {efectivo, qr, tarjeta, giftcard}
 function sumPagos(ventas){
@@ -8388,7 +8426,93 @@ function NotaBajaModal({baja, onClose}){
 // ══════════════════════════════════════════════════════════
 // NOTA DE VENTA — Modal detalle
 // ══════════════════════════════════════════════════════════
-function NotaVentaModal({venta, onClose, numVenta, onAnularVenta, esAdmin}){
+// Botón "Cambiar forma de pago" del detalle de venta. Corrige la misma venta:
+// no anula ni vuelve a cargar, así no se mueve stock y la caja abierta se ajusta.
+function CambiarPagoVenta({venta, onCambiar}){
+  const total=Number(venta.total)||0;
+  const [abierto,setAbierto]=useState(false);
+  const [metodo,setMetodo]=useState("");
+  const [montos,setMontos]=useState({efectivo:"",qr:"",tarjeta:""});
+  const [busy,setBusy]=useState(false);
+  const [msg,setMsg]=useState(null);
+  const enVuelo=useRef(false);
+  const sumaMixto=["efectivo","qr","tarjeta"].reduce((s,k)=>s+(parseFloat(montos[k])||0),0);
+  const mixtoCuadra=Math.abs(sumaMixto-total)<=0.01 && ["efectivo","qr","tarjeta"].filter(k=>(parseFloat(montos[k])||0)>0).length>=2;
+  const nuevo=metodo==="mixto"
+    ? "mixto|"+["efectivo","qr","tarjeta"].filter(k=>(parseFloat(montos[k])||0)>0).map(k=>`${k}:${parseFloat(montos[k])}`).join("|")
+    : metodo;
+  const igual=nuevo===venta.metodoPago;
+  const listo=!!metodo && !igual && (metodo!=="mixto"||mixtoCuadra);
+  async function guardar(){
+    if(!listo||enVuelo.current) return;
+    enVuelo.current=true; setBusy(true); setMsg(null);
+    try{
+      const txt=await onCambiar(venta.id, nuevo);
+      setMsg({ok:true,txt}); setAbierto(false); setMetodo("");
+    }catch(e){ setMsg({ok:false,txt:e.message||"No se pudo cambiar la forma de pago."}); }
+    finally{ enVuelo.current=false; setBusy(false); }
+  }
+  const opcion=(id,label)=>(
+    <button key={id} onClick={()=>{setMetodo(id);setMsg(null);}} style={{
+      flex:"1 1 0",minHeight:44,borderRadius:11,cursor:"pointer",fontFamily:FONT_UI,fontSize:13,fontWeight:700,
+      border:`1.5px solid ${metodo===id?C.blue:C.sep}`,background:metodo===id?`${C.blue}12`:"#fff",
+      color:metodo===id?C.blue:C.label,WebkitTapHighlightColor:"transparent"}}>{label}</button>
+  );
+  return (
+    <div style={{marginBottom:10}}>
+      {!abierto?(
+        <button onClick={()=>{setAbierto(true);setMsg(null);}} style={{
+          width:"100%",background:"none",border:`1.5px solid ${C.blue}`,borderRadius:14,padding:"12px 10px",
+          display:"flex",alignItems:"center",justifyContent:"center",gap:8,cursor:"pointer",
+          WebkitTapHighlightColor:"transparent"}}>
+          <span style={{fontSize:14,fontWeight:600,color:C.blue,fontFamily:FONT_UI}}>Cambiar forma de pago</span>
+        </button>
+      ):(
+        <div style={{background:`${C.blue}08`,border:`1.5px solid ${C.blue}40`,borderRadius:14,padding:14}}>
+          <div style={{fontSize:13,fontWeight:700,color:C.label,fontFamily:FONT,marginBottom:4}}>
+            Cambiar forma de pago · {$(total)}
+          </div>
+          <div style={{fontSize:12,color:C.label3,fontFamily:FONT,marginBottom:10}}>
+            Ahora figura: {textoFormaPago(venta.metodoPago)}. Corrige esta misma venta, sin anularla.
+          </div>
+          <div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:10}}>
+            {opcion("efectivo","Efectivo")}{opcion("qr","QR")}{opcion("tarjeta","Tarjeta")}{opcion("mixto","Mixto")}
+          </div>
+          {metodo==="mixto"&&(
+            <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:8,marginBottom:8}}>
+              {[["efectivo","Efectivo"],["qr","QR"],["tarjeta","Tarjeta"]].map(([k,l])=>(
+                <label key={k} style={{fontSize:11,color:C.label3,fontFamily:FONT}}>{l}
+                  <input type="number" inputMode="decimal" min="0" step="0.01" value={montos[k]}
+                    onChange={e=>setMontos(m=>({...m,[k]:e.target.value}))}
+                    style={{width:"100%",boxSizing:"border-box",minHeight:44,marginTop:4,border:`1px solid ${C.sep}`,
+                      borderRadius:10,padding:"8px 10px",fontSize:14,fontFamily:FONT}}/>
+                </label>
+              ))}
+              <div style={{gridColumn:"1 / -1",fontSize:12,fontFamily:FONT,color:mixtoCuadra?C.green:C.amber}}>
+                Suma {$(sumaMixto)} de {$(total)}{mixtoCuadra?"":" · tiene que cuadrar y usar al menos dos formas"}
+              </div>
+            </div>
+          )}
+          {igual&&metodo&&<div style={{fontSize:12,color:C.amber,fontFamily:FONT,marginBottom:8}}>Ya figura así.</div>}
+          <div style={{display:"flex",gap:8}}>
+            <button onClick={()=>{setAbierto(false);setMetodo("");}} disabled={busy} style={{
+              flex:1,minHeight:44,borderRadius:11,border:`1px solid ${C.sep}`,background:C.bg2,cursor:"pointer",
+              fontFamily:FONT,fontSize:13,color:C.label2}}>Cancelar</button>
+            <button onClick={guardar} disabled={!listo||busy} style={{
+              flex:1,minHeight:44,borderRadius:11,border:"none",background:listo&&!busy?C.blue:C.sep,
+              cursor:listo&&!busy?"pointer":"default",fontFamily:FONT,fontSize:13,fontWeight:700,color:"#fff"}}>
+              {busy?"Guardando…":"Guardar"}</button>
+          </div>
+        </div>
+      )}
+      {msg&&<div style={{marginTop:8,padding:"10px 12px",borderRadius:10,
+        background:msg.ok?`${C.green}12`:`${C.red}12`,border:`1px solid ${msg.ok?C.green:C.red}30`,
+        fontSize:13,color:msg.ok?C.green:C.red,fontFamily:FONT}}>{msg.txt}</div>}
+    </div>
+  );
+}
+
+function NotaVentaModal({venta, onClose, numVenta, onAnularVenta, onCambiarPago, esAdmin}){
   if(!venta) return null;
   const [menuOpen,       setMenuOpen]       = useState(false);
   const [showFactura,    setShowFactura]     = useState(false);
@@ -8575,6 +8699,10 @@ function NotaVentaModal({venta, onClose, numVenta, onAnularVenta, esAdmin}){
           <span style={{fontSize:13,fontWeight:700,color:"#fff",fontFamily:FONT_UI}}>Ver PDF</span>
         </button>
       </div>
+
+      {!venta.anulada&&onCambiarPago&&!/^Loop\b/.test(venta.metodoPago||"")&&(
+        <CambiarPagoVenta key={venta.id} venta={venta} onCambiar={onCambiarPago}/>
+      )}
 
       {/* ── Anulaciones ── */}
       {!venta.anulada&&(
@@ -18807,6 +18935,31 @@ function App(){
     }, user);
   }
 
+  // Corrige la forma de pago de la misma venta (sin anular ni volver a cargar).
+  // Devuelve el texto para mostrar; si no se puede, lanza el motivo.
+  async function handleCambiarPagoVenta(ventaId, metodoPago){
+    const v = ventas.find(x=>x.id===ventaId);
+    if(!v || v.anulada) throw new Error("La venta está anulada.");
+    if(/^Loop\b/.test(v.metodoPago||"")) throw new Error("Las ventas de Loop las cobra Loop; no se cambian acá.");
+    if(parsePago(v.metodoPago, Number(v.total)||0).giftcard>0 || Number(v.gcUsado)>0)
+      throw new Error("Esta venta usó gift card; su forma de pago no se cambia desde acá.");
+    if(typeof navigator!=="undefined" && navigator.onLine===false)
+      throw new Error("Sin conexión. Para cambiar la forma de pago hace falta internet.");
+    const r = await sbCambiarPagoVenta(ventaId, metodoPago);
+    const vNueva = {...v, metodoPago, efectivo:r.pagos?.efectivo??v.efectivo, qr:r.pagos?.qr??v.qr, tarjeta:r.pagos?.tarjeta??v.tarjeta};
+    setVentas(p=>p.map(x=>x.id===ventaId?vNueva:x));
+    setVentaDetalle(d=>d?.id===ventaId?vNueva:d);
+    const antes = textoFormaPago(r.antes ?? v.metodoPago), despues = textoFormaPago(metodoPago);
+    logAudit("VENTA_PAGO_CAMBIADO", {
+      resumen: `Forma de pago de ${ventaId}: ${antes} pasó a ${despues} · Bs ${r.total ?? v.total}`,
+      ventaId, antes: r.antes ?? v.metodoPago, despues: metodoPago,
+      total: r.total ?? v.total, cajaTurnoId: r.cajaTurnoId ?? null, fechaVenta: v.fecha,
+    }, user);
+    return r.cajaTurnoId
+      ? `Listo: ahora es ${despues}. La caja abierta ya lo cuenta así.`
+      : `Listo: ahora es ${despues}. Esta venta no está en ningún turno de caja, así que la caja no cambia.`;
+  }
+
   function toggleAlq(marcaId){
     const e=alqMes.find(a=>a.marcaId===marcaId);
     if(e) setAlq(p=>p.map(a=>a.marcaId===marcaId&&a.mes===mes&&a.anio===anio?{...a,pagado:!a.pagado,fechaPago:!a.pagado?hoy():""}:a));
@@ -19582,6 +19735,7 @@ function App(){
         esAdmin={user?.rol==="admin"}
         onClose={()=>setVentaDetalle(null)}
         onAnularVenta={handleAnularVenta}
+        onCambiarPago={handleCambiarPagoVenta}
       />
 
       {/* ── NOTA DE BAJA MODAL ── */}
