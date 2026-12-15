@@ -1007,7 +1007,7 @@ async function sbCrearAuthUsuario(usuario, password, nombre, rol, marcaId) {
   try {
     const db = await getSupabase();
     const { data: { session } } = await db.auth.getSession();
-    if (!session) return false;
+    if (!session) return { ok:false, error:"Tu sesión de administrador venció. Salí y volvé a entrar." };
     const res = await fetch(
       "https://uqphxiixdulqscbfyxhz.supabase.co/functions/v1/crear-usuario",
       {
@@ -1016,13 +1016,19 @@ async function sbCrearAuthUsuario(usuario, password, nombre, rol, marcaId) {
           "Content-Type": "application/json",
           "Authorization": `Bearer ${session.access_token}`,
         },
-        body: JSON.stringify({ usuario, password, nombre, rol, marca_id: marcaId || null }),
+        // La función de la nube exige un id único por pedido (operationId):
+        // sin él rechazaba toda alta de caja/admin con "operationId inválido".
+        body: JSON.stringify({ usuario, password, nombre, rol, marca_id: marcaId || null,
+          operationId: crypto.randomUUID() }),
       }
     );
-    const data = await res.json();
-    if (!res.ok) { console.warn("crear-usuario edge fn:", data.error); return false; }
-    return true;
-  } catch(e) { console.warn("sbCrearAuthUsuario:", e.message); return false; }
+    const data = await res.json().catch(()=>({}));
+    if (!res.ok || data.ok === false) {
+      console.warn("crear-usuario edge fn:", data.error);
+      return { ok:false, error: data.error || `La nube respondió ${res.status}` };
+    }
+    return { ok:true };
+  } catch(e) { console.warn("sbCrearAuthUsuario:", e.message); return { ok:false, error:e.message }; }
 }
 
 async function sbCambiarPassword(nuevoPassword) {
@@ -26681,6 +26687,8 @@ function UserFormModal({editUser, usuarios, onClose, onGuardar}){
     if(!f.usuario.trim()){ setMsg("Usuario requerido"); return; }
     if(isNew&&!f.password){ setMsg("Contraseña requerida"); return; }
     if(isNew&&f.password.length<6){ setMsg("Mínimo 6 caracteres en contraseña"); return; }
+    if(isNew&&f.rol!=="marca"&&f.password.length<8){ setMsg("Para caja y administración la contraseña necesita al menos 8 caracteres"); return; }
+    if(isNew&&f.rol!=="marca"&&!/^[a-z0-9._-]{3,40}$/.test(f.usuario.toLowerCase().trim())){ setMsg("Usuario: solo letras sin acentos, números, punto, guion o guion bajo (3 a 40)"); return; }
     if(f.rol==="marca"&&!f.marcaId){ setMsg("Seleccioná la marca"); return; }
     if(isNew&&usuarios.find(u=>u.usuario===f.usuario.toLowerCase())){
       setMsg("Ese nombre de usuario ya existe"); return;
@@ -28158,11 +28166,12 @@ function ConfigTab({user, logout, onRecargarDesdeSupabase, onSyncCompleto, permP
       // Las marcas entran por la tabla usuarios (sin Auth): su alta no depende
       // de la sesión de admin ni de la edge function. Caja/admin sí requieren
       // cuenta de Auth real (libro de caja protegido con JWT).
-      const creada = data.rol==="marca"
-        ? await sbGuardarUsuarioMarca(data.usuario, data.password, data.nombre, data.marcaId)
-        : (data.password && await sbCrearAuthUsuario(data.usuario,data.password,data.nombre,data.rol,data.marcaId));
-      if(!creada){
-        addToast(`No se pudo crear la cuenta @${data.usuario}`,"error");return;
+      const r = data.rol==="marca"
+        ? {ok: await sbGuardarUsuarioMarca(data.usuario, data.password, data.nombre, data.marcaId)}
+        : (data.password ? await sbCrearAuthUsuario(data.usuario,data.password,data.nombre,data.rol,data.marcaId)
+                         : {ok:false, error:"Falta la contraseña"});
+      if(!r.ok){
+        addToast(`No se pudo crear la cuenta @${data.usuario}${r.error?": "+r.error:""}`,"error");return;
       }
       const nuevoUsuario = {...data,password:undefined,estado:"activo",marcaId:data.marcaId?Number(data.marcaId):undefined};
       guardarUsuarios(
