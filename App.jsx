@@ -2143,7 +2143,8 @@ function extraerTallaCodigo(codigo){
   return antesDelCorrelativo.find(p=>TALLAS_CODIGO.has(p))||"";
 }
 function tallaComparable(talla){
-  const t=String(talla||"").trim().toUpperCase().replace(/Ú/g,"U").replace(/\s+/g,"");
+  // "TALLA UNICA" (como la escriben algunas marcas) es lo mismo que "ÚNICA".
+  const t=String(talla||"").trim().toUpperCase().replace(/Ú/g,"U").replace(/\s+/g,"").replace(/^TALLA(?=.)/,"");
   return ({SM:"S/M",ML:"M/L",LXL:"L/XL",TU:"T/U",U:"T/U",UNICA:"T/U"})[t]||t;
 }
 
@@ -10522,6 +10523,57 @@ function esFilaGuiaImportacion(row, marcaReconocida=false){
     "example","#ref","##","instrucciones","plantilla"];
   return guias.some(g=>primera===g||primera.startsWith(g+" ")||primera.startsWith(g+":"));
 }
+// SHE codifica por PRECIO: el código es el tipo de pieza + el precio con un
+// cero adelante (A-075 = aretes de Bs 75, SHE-0185 = collar de Bs 185,
+// RELOJ0730 = reloj de Bs 730). Su Excel trae ese código en DESCRIPCIÓN; antes
+// el generador lo ignoraba y armaba SHE-TALLA-NNN con la talla "TALLA ÚNICA".
+// Devuelve {codigo, nombre} para la fila o {error}. Si el código ya existe
+// (aunque se haya escrito con o sin guion), la fila repone ese mismo producto.
+const MARCA_SHE_ID = 9;
+const SHE_PREFIJOS = [
+  [/\bSET\b/, "S-"], [/ARETE|ARGOLLA|TOPITO/, "A-"], [/PULSER|BRAZALET/, "B-"],
+  [/COLLAR|CADENA|GARGANT|CHOKER/, "SHE-"], [/ANILLO/, "R-"], [/RELOJ/, "RELOJ"],
+  [/GAFA|LENTE/, "G-"], [/PIERCING/, "P-"],
+];
+const SHE_CODIGO_RX = /^(A|B|BR|S|R|P|G|GAF|SHE|RELOJ)-?(\d{2,5})$/;
+function codigoPrecioShe(producto, descripcion, precio, inventario){
+  const N=v=>String(v??"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toUpperCase().trim();
+  const clave=c=>{const m=N(c).match(SHE_CODIGO_RX);return m?`${m[1]}|${Number(m[2])}`:null;};
+  const pr=Number(precio);
+  if(!(pr>0)) return {error:"SHE: falta el precio para armar el código"};
+  if(!Number.isInteger(pr)) return {error:`SHE: el precio Bs ${precio} tiene centavos; el código de precio necesita un número entero`};
+  const escrito=N(descripcion).split(/[\s·,;/]+/).find(t=>SHE_CODIGO_RX.test(t))
+    || N(producto).split(/[\s·,;/]+/).find(t=>SHE_CODIGO_RX.test(t)) || "";
+  let tipo=N(producto)||N(descripcion).replace(/[^A-Z ]+/g," ").trim();
+  let codigo=escrito;
+  if(codigo){
+    const num=Number(codigo.match(SHE_CODIGO_RX)[2]);
+    if(num!==pr) return {error:`SHE: el código ${codigo} dice Bs ${num} pero el precio es Bs ${pr}`};
+  }else{
+    const pre=SHE_PREFIJOS.find(([rx])=>rx.test(tipo));
+    if(!pre){
+      // Pieza sin tipo conocido (ej. bolsitas de regalo): solo se repone si ya
+      // existe una sola ficha de SHE con ese nombre y ese precio.
+      const mismo=(inventario||[]).filter(p=>Number(p.marcaId)===MARCA_SHE_ID&&Number(p.precio)===pr&&
+        tipo&&N(p.nombre).startsWith(tipo));
+      if(mismo.length===1) return {codigo:mismo[0].codigo, nombre:mismo[0].nombre, existente:true};
+      return {error:"SHE: no se reconoce el tipo de pieza; escribí el código de precio en DESCRIPCIÓN (ej. A-075)"};
+    }
+    codigo=`${pre[1]}0${pr}`;
+  }
+  const deShe=(inventario||[]).filter(p=>Number(p.marcaId)===MARCA_SHE_ID);
+  const exacto=deShe.find(p=>N(p.codigo)===codigo);
+  const parecidos=exacto?[exacto]:deShe.filter(p=>clave(p.codigo)===clave(codigo));
+  if(parecidos.length>1) return {error:`SHE: ${codigo} se parece a ${parecidos.map(p=>p.codigo).join(" y ")}; escribí el código exacto de la etiqueta`};
+  if(parecidos.length===1){
+    const p=parecidos[0];
+    if(Number(p.precio)!==pr) return {error:`SHE: ${p.codigo} existe con precio Bs ${p.precio}, no Bs ${pr}`};
+    return {codigo:p.codigo, nombre:p.nombre, existente:true};
+  }
+  const tipoNombre=(tipo.replace(SHE_CODIGO_RX,"").replace(/[·]/g," ").replace(/\s+/g," ").trim())||"ACCESORIO";
+  return {codigo, nombre:`${tipoNombre} BS. ${pr}`, existente:false};
+}
+
 function codigoExistenteEnDescripcion(desc, marcaId, precio, talla, color, inventario){
   const texto=String(desc||"").trim().toUpperCase();
   const normal=s=>String(s||"").normalize("NFD").replace(/[\u0300-\u036f]/g,"")
@@ -10910,14 +10962,20 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
         // Un padrón de siete columnas no trae SKU. Si la descripción termina
         // con un código histórico de la misma marca, nombre y precio, respetar
         // ese código en vez de crear otro MARCA-TALLA-NNN.
-        const existentePorCodigo= !skuRaw&&marcaEnc
+        // SHE: el código siempre es el de precio (ver codigoPrecioShe).
+        const precioShe = !skuRaw&&marcaEnc&&Number(marcaEnc.id)===MARCA_SHE_ID
+          ? codigoPrecioShe(productoRaw, descRaw||desc, precio, inv)
+          : null;
+        const existentePorCodigo= !skuRaw&&marcaEnc&&!precioShe
           ? codigoExistenteEnDescripcion(desc,marcaEnc.id,precio,tallaRaw,colorRaw,inv)
           : null;
-        const autoSKU = !skuRaw&&!existentePorCodigo;
+        const autoSKU = !skuRaw&&!existentePorCodigo&&!precioShe;
         const tallaParaCod = tallaRaw || (isIZi ? (catRaw||"").replace(/[^A-Za-z]/g,"").slice(0,3).toUpperCase() : "TU");
-        const sku = skuRaw || existentePorCodigo?.codigo || genCodImport(marcaEnc?.nombre||marcaRaw, desc, tallaParaCod, usadosSet);
-        if(skuRaw||existentePorCodigo) usadosSet.add(sku);
+        const sku = skuRaw || precioShe?.codigo || existentePorCodigo?.codigo
+          || (precioShe ? "SHE-SIN-CODIGO" : genCodImport(marcaEnc?.nombre||marcaRaw, desc, tallaParaCod, usadosSet));
+        if(skuRaw||existentePorCodigo||precioShe?.codigo) usadosSet.add(sku);
         if(existentePorCodigo) desc=existentePorCodigo.nombre;
+        if(precioShe?.nombre) desc=precioShe.nombre;
 
         // ── Construir fila ────────────────────────────────────────────
         const fila = {
@@ -10934,6 +10992,7 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
           _errs:[], _dup:false,
         };
 
+        if(precioShe?.error) fila._errs.push(precioShe.error);
         if(!fila.desc)    fila._errs.push("Sin producto");
         if(fila.precio<=0) fila._errs.push("Precio inválido o cero");
         if(!marcaEnc)      fila._errs.push(`Marca "${marcaRaw||"—"}" no encontrada`);
