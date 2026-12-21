@@ -10925,10 +10925,11 @@ function ImportarExcelModal({inv, onImportar, onClose, onArchivoCapturado}){
         // Antes se buscaba "plantilla" en toda la fila: "plantilla de corcho"
         // hizo desaparecer tres zapatos de Ramona sin avisar.
         if(esFilaGuiaImportacion(row,!!matchMarca(marcaRaw))) continue;
-        // Saltar si la fila parece ser otra fila de encabezado
-        // Requiere al menos 2 coincidencias de header para evitar falsos positivos
-        // (ej: "BICOLOR" contiene "color" que es un header pero NO es encabezado)
-        const hMatches = headers.filter(h=>h.length>4&&rowText.includes(h)).length;
+        // Saltar si la fila es otra fila de encabezado: al menos 2 celdas que dicen
+        // exactamente el nombre de una columna. Antes se buscaba dentro del texto y
+        // "VESTIDO LARGO BICOLOR" (LARGO + COLOR) se salteaba como encabezado (21/12/2026).
+        const celdas = row.map(c=>n(String(c)).trim());
+        const hMatches = headers.filter(h=>h.length>4&&celdas.includes(h)).length;
         if(hMatches>=2 && rowText.length<200 && i>hRow+2) continue;
 
         if(!descRaw && !skuRaw) continue; // fila sin datos útiles
