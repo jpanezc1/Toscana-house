@@ -239,7 +239,9 @@ function fichaDeFila(valores){
   const limpio = v => String(v??"").replace(/\s+/g," ").trim().slice(0,160);
   const f = {};
   for(const k of FICHA_CAMPOS){ const v = limpio(valores?.[k]); if(v) f[k] = v; }
-  if(f.calce){ const c = FICHA_CALCES[norm(f.calce).toLowerCase().replace(/\s*fit$/,"").trim()]; if(c) f.calce = c; }
+  // Sin tildes y en minúscula ("Clásico" = clasico). Antes llamaba a un norm() que solo existe dentro del
+  // importador: un padrón con CALCE lleno cortaba toda la carga con "norm is not defined" (21/12/2026).
+  if(f.calce){ const clave = f.calce.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase().replace(/\s*fit$/,"").trim(); const c = FICHA_CALCES[clave]; if(c) f.calce = c; }
   return Object.keys(f).length ? f : null;
 }
 async function sbGuardarFichas(fichas) {
@@ -2145,7 +2147,8 @@ function extraerTallaCodigo(codigo){
 function tallaComparable(talla){
   // "TALLA UNICA" (como la escriben algunas marcas) es lo mismo que "ÚNICA".
   const t=String(talla||"").trim().toUpperCase().replace(/Ú/g,"U").replace(/\s+/g,"").replace(/^TALLA(?=.)/,"");
-  return ({SM:"S/M",ML:"M/L",LXL:"L/XL",TU:"T/U",U:"T/U",UNICA:"T/U"})[t]||t;
+  // 2XL y XXL son la misma talla: el padrón ofrece XXL y Comfy cargó sus prendas como 2XL (21/12/2026).
+  return ({SM:"S/M",ML:"M/L",LXL:"L/XL",TU:"T/U",U:"T/U",UNICA:"T/U","2XL":"XXL","3XL":"XXXL"})[t]||t;
 }
 
 // Construye la línea completa para etiqueta e inventario: NOMBRE TALLA X COLOR Y
@@ -10621,8 +10624,12 @@ function resolverEtiquetaImportacion(inv,f,conCodigo){
   }
   const opciones=inv.filter(p=>marca(p)&&n(p.nombre)===n(f.desc)&&
     (!talla(p)||!f.talla||tallaComparable(talla(p))===tallaComparable(f.talla)));
-  const unicas=[...new Map(opciones.map(p=>{const b=principal(p);return [b.id,b];})).values()];
-  if(unicas.length===1 && color(unicas[0])===n(f.color) && talla(unicas[0]))return {producto:unicas[0]};
+  // El color también separa prendas: un short GRIS no repone el código del NEGRO (21/12/2026). Se descartan
+  // las fichas que dicen otro color; las que no tienen color quedan como opción para que alguien elija.
+  const colorFila=n(f.color);
+  const unicas=[...new Map(opciones.map(p=>{const b=principal(p);return [b.id,b];})).values()]
+    .filter(p=>!colorFila||!color(p)||color(p)===colorFila);
+  if(unicas.length===1 && color(unicas[0])===colorFila && talla(unicas[0]))return {producto:unicas[0]};
   return unicas.length ? {opciones:unicas} : {};
 }
 
