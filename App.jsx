@@ -3383,13 +3383,26 @@ function guardarCfgLiq(marcaId, cfg) {
   clearTimeout(_cfgSaveTimers[id]);
   _cfgSaveTimers[id] = setTimeout(()=>{ sbGuardarConfigMarca(id, patch); }, 600);
 }
+// Servicio contable: Bs 30 fijos por marca cada mes desde diciembre 2026 (JP, 22/12/2026).
+// Lo pone el sistema en toda liquidación; ya no se escribe a mano. Una línea "contable"
+// cargada a mano en esos meses se ignora para no cobrarlo dos veces. Los meses anteriores
+// (y sus cierres) quedan como estaban: ahí el servicio contable se cargó a mano.
+const SERVICIO_CONTABLE_DESDE = "2026-12";
+const SERVICIO_CONTABLE_BS = 30;
+const esServicioContableManual = g => !g?.fijo && !esReintegroLiq(g) && /contab/i.test(String(g?.desc||""));
 function leerGastosLiq(marcaId, MK) {
   const key = `th_liq_gastos_${marcaId}_${MK}`;
-  try { return JSON.parse(localStorage.getItem(key) || "[]"); }
-  catch { return []; }
+  let gastos;
+  try { gastos = JSON.parse(localStorage.getItem(key) || "[]"); }
+  catch { gastos = []; }
+  if(!Array.isArray(gastos)) gastos = [];
+  if(!(String(MK||"") >= SERVICIO_CONTABLE_DESDE)) return gastos;
+  return [{id:"servicio-contable", desc:"Servicio contable", monto:SERVICIO_CONTABLE_BS, fijo:true},
+    ...gastos.filter(g=>!esServicioContableManual(g))];
 }
 function guardarGastosLiq(marcaId, MK, gastos) {
-  sbKVGuardar(`gastos_${marcaId}_${MK}`, gastos); // nube + espejo local
+  // La línea fija no se guarda: la agrega leerGastosLiq cada vez.
+  sbKVGuardar(`gastos_${marcaId}_${MK}`, gastos.filter(g=>!g.fijo)); // nube + espejo local
 }
 // Ajustes firmados: gastos positivos descuentan; reintegros negativos suman.
 // Se conserva el almacenamiento existente para sincronización y cierres históricos.
@@ -7017,7 +7030,14 @@ function LiqModal({marcaId,ventas,mes,anio,MK,cierres,setCierres,onClose,syncCie
             display:"flex",alignItems:"center",justifyContent:"center",
             WebkitTapHighlightColor:"transparent"}}>+</button>
         </div>
-        {gastos.filter(g=>!esReintegroLiq(g)).map(g=>(
+        {gastos.filter(g=>!esReintegroLiq(g)).map(g=>g.fijo?(
+          <div key={g.id} title="Fijo para todas las marcas" style={{display:"flex",gap:8,marginBottom:8,alignItems:"center",
+            padding:"9px 10px",borderRadius:8,border:`1px dashed ${C.sep}`,background:C.bg2,fontFamily:FONT,fontSize:13}}>
+            <span style={{flex:1,color:C.label}}>{g.desc} <span style={{color:C.label3,fontSize:11}}>· fijo</span></span>
+            <span style={{width:90,textAlign:"right",color:C.label}}>{g.monto}</span>
+            <span style={{width:28,flexShrink:0}}/>
+          </div>
+        ):(
           <div key={g.id} style={{display:"flex",gap:8,marginBottom:8,alignItems:"center"}}>
             <input type="text" placeholder="Descripción del gasto" value={g.desc}
               onChange={e=>changeGasto(g.id,"desc",e.target.value)}
